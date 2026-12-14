@@ -13,7 +13,7 @@ use crate::{
         CopyOptions, ObjectSource,
     },
     load::{load_document, map_file},
-    merge::{merge_whole_bytes_inputs_streaming, merge_whole_inputs_streaming, MergeBytesInput},
+    merge::{merge_whole_bytes_inputs_streaming, merge_whole_inputs_streaming},
     range::{PageRangeError, PageRangeGroup},
     repair::with_repair_retry,
     split_template::{SinglePageTemplate, WriteGate},
@@ -161,10 +161,7 @@ pub fn split_from_bytes_with_password(
 
     if let [output] = outputs {
         if output.range.is_full_document() {
-            let pdf = merge_whole_bytes_inputs_streaming(
-                &[MergeBytesInput::all(input.to_vec())],
-                password,
-            )?;
+            let pdf = merge_whole_bytes_inputs_streaming(&[input], password)?;
             return Ok(vec![PdfBytesOutput { index: 0, pdf }]);
         }
     }

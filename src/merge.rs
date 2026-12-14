@@ -158,7 +158,8 @@ pub fn merge_from_bytes_with_options(
     let password = options.password.as_deref();
 
     if inputs.iter().all(|input| input.ranges.is_empty()) {
-        return merge_whole_bytes_inputs_streaming(inputs, password);
+        let buffers: Vec<&[u8]> = inputs.iter().map(|input| input.bytes.as_slice()).collect();
+        return merge_whole_bytes_inputs_streaming(&buffers, password);
     }
 
     let mut force_repair: BTreeSet<usize> = BTreeSet::new();
@@ -209,7 +210,7 @@ pub fn merge_from_bytes_with_options(
 }
 
 pub(crate) fn merge_whole_bytes_inputs_streaming(
-    inputs: &[MergeBytesInput],
+    inputs: &[&[u8]],
     password: Option<&str>,
 ) -> Result<Vec<u8>> {
     let mut force_repair: BTreeSet<usize> = BTreeSet::new();
@@ -217,14 +218,10 @@ pub(crate) fn merge_whole_bytes_inputs_streaming(
         let mut failed_index = None;
         let mut writer = StreamingPdfWriter::new(Vec::new())?;
         let result = (|| {
-            for (index, input) in inputs.iter().enumerate() {
+            for (index, bytes) in inputs.iter().enumerate() {
                 let label = memory_input_label(index);
-                let source = open_merge_source(
-                    &input.bytes,
-                    &label,
-                    password,
-                    force_repair.contains(&index),
-                )?;
+                let source =
+                    open_merge_source(bytes, &label, password, force_repair.contains(&index))?;
                 let appended = (|| {
                     let page_ids = source.page_ids()?;
                     if page_ids.is_empty() {
