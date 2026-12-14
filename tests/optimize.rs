@@ -7,6 +7,10 @@ use lopdf::{dictionary, Document, Object, ObjectId, Stream};
 use pdq::{optimize, OptimizeOptions};
 use predicates::prelude::*;
 use tempfile::tempdir;
+use zune_core::{
+    bytestream::ZCursor, colorspace::ColorSpace as ZuneColorSpace, options::DecoderOptions,
+};
+use zune_jpeg::JpegDecoder;
 
 fn make_gradient_rgb(w: u32, h: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity((w * h * 3) as usize);
@@ -546,16 +550,70 @@ fn resizes_smask_alongside_parent_as_flate_gray_and_skips_on_broken_smask() {
 }
 
 #[test]
-fn form_xobject_ctm_and_shared_image_uses_max_effective_dpi() {
+fn form_xobject_ctm_is_accumulated_for_downscaling() {
+    let temp = tempdir().unwrap();
+    let input = temp.path().join("in.pdf");
+    let output = temp.path().join("out.pdf");
+
+    // 800x800 JPEG drawn inside a Form XObject with /Matrix [0.5 0 0 0.5 0 0]
+    // and inner cm [288 0 0 288 0 0] => effective drawn size 144x144 pt (2x2 in) => 400 DPI.
+    let jpeg = encode_jpeg(&make_noisy_rgb(800, 800), 800, 800, ColorType::Rgb, 95);
+
+    let mut doc = Document::with_version("1.7");
+    let img_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image",
+            "Width" => 800, "Height" => 800,
+            "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+            "Filter" => "DCTDecode",
+            "Length" => jpeg.len() as i64,
+        },
+        jpeg,
+    ));
+
+    let form_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 288.into(), 288.into()],
+            "Matrix" => vec![0.5_f32.into(), 0.into(), 0.into(), 0.5_f32.into(), 0.into(), 0.into()],
+            "Resources" => dictionary! {
+                "XObject" => dictionary! { "Im0" => img_id },
+            },
+        },
+        b"q 288 0 0 288 0 0 cm /Im0 Do Q".to_vec(),
+    ));
+
+    build_single_page_pdf(
+        &mut doc,
+        vec![("Fm0", form_id)],
+        b"q 1 0 0 1 0 0 cm /Fm0 Do Q",
+        false,
+    );
+    save_doc(&mut doc, &input);
+
+    let report = optimize(&input, &output, &OptimizeOptions::default()).unwrap();
+    assert!(!report.kept_original);
+    assert_eq!(report.images_total, 1);
+    assert_eq!(report.images_optimized, 1);
+
+    let out_doc = Document::load(&output).unwrap();
+    let stream = out_doc.get_object(img_id).unwrap().as_stream().unwrap();
+    assert_eq!(stream.dict.get(b"Width").unwrap().as_i64().unwrap(), 400);
+    assert_eq!(stream.dict.get(b"Height").unwrap().as_i64().unwrap(), 400);
+}
+
+#[test]
+fn shared_image_preserves_resolution_at_largest_placement() {
     let temp = tempdir().unwrap();
     let input = temp.path().join("in.pdf");
     let output = temp.path().join("out.pdf");
 
     // Shared 800x800 JPEG:
-    // - Drawn directly on page at 576x576 pt (8x8 in) => 100 DPI (would be skipped!)
-    // - Drawn inside Form XObject with /Matrix [0.5 0 0 0.5 0 0] and inner cm [288 0 0 288 0 0]
-    //   => effective drawn size 144x144 pt (2x2 in) => 400 DPI!
-    // Max DPI across occurrences = 400 DPI => MUST downscale to 400x400!
+    // - Drawn directly on page at 576x576 pt (8x8 in) => 100 DPI (largest placement)
+    // - Drawn inside Form XObject at 144x144 pt (2x2 in) => 400 DPI (smaller placement)
+    // Minimum DPI across placements = 100 DPI => must NOT downscale so the 8x8 in
+    // placement is not degraded below its original 100 DPI.
     let jpeg = encode_jpeg(&make_noisy_rgb(800, 800), 800, 800, ColorType::Rgb, 95);
 
     let mut doc = Document::with_version("1.7");
@@ -592,14 +650,267 @@ fn form_xobject_ctm_and_shared_image_uses_max_effective_dpi() {
     save_doc(&mut doc, &input);
 
     let report = optimize(&input, &output, &OptimizeOptions::default()).unwrap();
-    assert!(!report.kept_original);
+    assert!(report.kept_original);
     assert_eq!(report.images_total, 1);
+    assert_eq!(report.images_optimized, 0);
+    assert_eq!(fs::read(&input).unwrap(), fs::read(&output).unwrap());
+}
+
+#[test]
+fn stretched_image_scales_each_axis_independently() {
+    let temp = tempdir().unwrap();
+    let input = temp.path().join("in.pdf");
+    let output = temp.path().join("out.pdf");
+
+    // 3000x500 JPEG drawn in a 720x720 pt (10x10 in) box:
+    // x_dpi = 300 (> 250 hysteresis), y_dpi = 50 (< 200 target).
+    // X should scale to 2000 (200 DPI) while Y stays at 500 (50 DPI, never 333).
+    let jpeg = encode_jpeg(&make_noisy_rgb(3000, 500), 3000, 500, ColorType::Rgb, 95);
+
+    let mut doc = Document::with_version("1.7");
+    let img_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image",
+            "Width" => 3000, "Height" => 500,
+            "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+            "Filter" => "DCTDecode",
+            "Length" => jpeg.len() as i64,
+        },
+        jpeg,
+    ));
+
+    build_single_page_pdf(
+        &mut doc,
+        vec![("Im0", img_id)],
+        b"q 720 0 0 720 0 0 cm /Im0 Do Q",
+        false,
+    );
+    save_doc(&mut doc, &input);
+
+    let report = optimize(&input, &output, &OptimizeOptions::default()).unwrap();
+    assert!(!report.kept_original);
     assert_eq!(report.images_optimized, 1);
 
     let out_doc = Document::load(&output).unwrap();
     let stream = out_doc.get_object(img_id).unwrap().as_stream().unwrap();
-    assert_eq!(stream.dict.get(b"Width").unwrap().as_i64().unwrap(), 400);
-    assert_eq!(stream.dict.get(b"Height").unwrap().as_i64().unwrap(), 400);
+    assert_eq!(stream.dict.get(b"Width").unwrap().as_i64().unwrap(), 2000);
+    assert_eq!(stream.dict.get(b"Height").unwrap().as_i64().unwrap(), 500);
+}
+
+fn decode_raw_4ch(bytes: &[u8], out_cs: ZuneColorSpace) -> Vec<u8> {
+    let opts = DecoderOptions::default().jpeg_set_out_colorspace(out_cs);
+    let mut dec = JpegDecoder::new_with_options(ZCursor::new(bytes), opts);
+    dec.decode().unwrap()
+}
+
+fn mean_4ch(pixels: &[u8]) -> [f64; 4] {
+    let mut sums = [0.0_f64; 4];
+    let n = (pixels.len() / 4) as f64;
+    for px in pixels.chunks_exact(4) {
+        for i in 0..4 {
+            sums[i] += f64::from(px[i]);
+        }
+    }
+    sums.map(|s| s / n)
+}
+
+#[test]
+fn cmyk_jpeg_flate_and_ycck_preserve_channels_and_survive_reoptimization() {
+    let temp = tempdir().unwrap();
+
+    // Build a 400x400 CMYK image with strong non-symmetric channel means around
+    // (205, 55, 35, 16) plus slight texture so downscaling shrinks byte size.
+    let mut base_cmyk = Vec::with_capacity(400 * 400 * 4);
+    for y in 0..400u32 {
+        for x in 0..400u32 {
+            let jitter = ((x * 7 + y * 13) & 0x07) as u8;
+            base_cmyk.extend_from_slice(&[200 + jitter, 50 + jitter, 30 + jitter, 12 + jitter]);
+        }
+    }
+
+    // 1. Plain CMYK JPEG + re-optimization pass at lower DPI (must not invert or panic)
+    let cmyk_in = temp.path().join("cmyk_in.pdf");
+    let cmyk_out1 = temp.path().join("cmyk_out1.pdf");
+    let cmyk_out2 = temp.path().join("cmyk_out2.pdf");
+    let cmyk_jpeg = encode_jpeg(&base_cmyk, 400, 400, ColorType::Cmyk, 95);
+    let orig_stored_mean = mean_4ch(&decode_raw_4ch(&cmyk_jpeg, ZuneColorSpace::CMYK));
+
+    let mut doc = Document::with_version("1.7");
+    let img_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image",
+            "Width" => 400, "Height" => 400,
+            "ColorSpace" => "DeviceCMYK", "BitsPerComponent" => 8,
+            "Decode" => vec![1.into(), 0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into(), 0.into()],
+            "Filter" => "DCTDecode",
+            "Length" => cmyk_jpeg.len() as i64,
+        },
+        cmyk_jpeg,
+    ));
+    build_single_page_pdf(
+        &mut doc,
+        vec![("Im0", img_id)],
+        b"q 72 0 0 72 0 0 cm /Im0 Do Q",
+        false,
+    );
+    save_doc(&mut doc, &cmyk_in);
+
+    // 400px in 1 inch = 400 DPI -> downscale to 200 DPI (200x200)
+    let r1 = optimize(&cmyk_in, &cmyk_out1, &OptimizeOptions::default()).unwrap();
+    assert!(!r1.kept_original);
+    assert_eq!(r1.images_optimized, 1);
+
+    let out1_doc = Document::load(&cmyk_out1).unwrap();
+    let out1_stream = out1_doc.get_object(img_id).unwrap().as_stream().unwrap();
+    let out1_mean = mean_4ch(&decode_raw_4ch(&out1_stream.content, ZuneColorSpace::CMYK));
+    for i in 0..4 {
+        assert!(
+            (orig_stored_mean[i] - out1_mean[i]).abs() < 4.0,
+            "CMYK JPEG channel {i} inverted/drifted: in={} out={}",
+            orig_stored_mean[i],
+            out1_mean[i]
+        );
+    }
+
+    // Second pass at 100 DPI must NOT panic in zune-jpeg and must preserve channels!
+    let r2 = optimize(
+        &cmyk_out1,
+        &cmyk_out2,
+        &OptimizeOptions {
+            dpi: 100,
+            quality: 85,
+            password: None,
+        },
+    )
+    .unwrap();
+    assert!(!r2.kept_original);
+    assert_eq!(r2.images_optimized, 1);
+    let out2_doc = Document::load(&cmyk_out2).unwrap();
+    let out2_stream = out2_doc.get_object(img_id).unwrap().as_stream().unwrap();
+    let out2_mean = mean_4ch(&decode_raw_4ch(&out2_stream.content, ZuneColorSpace::CMYK));
+    for i in 0..4 {
+        assert!(
+            (orig_stored_mean[i] - out2_mean[i]).abs() < 6.0,
+            "CMYK re-optimized channel {i} drifted: in={} out={}",
+            orig_stored_mean[i],
+            out2_mean[i]
+        );
+    }
+
+    // 2. FlateDecode CMYK image (no /Decode): output stored JPEG values must match raw CMYK!
+    let flate_in = temp.path().join("cmyk_flate_in.pdf");
+    let flate_out = temp.path().join("cmyk_flate_out.pdf");
+    let flate_bytes = zlib_compress(&base_cmyk);
+    let raw_mean = mean_4ch(&base_cmyk);
+
+    let mut fdoc = Document::with_version("1.7");
+    let fimg_id = fdoc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image",
+            "Width" => 400, "Height" => 400,
+            "ColorSpace" => "DeviceCMYK", "BitsPerComponent" => 8,
+            "Filter" => "FlateDecode",
+            "Length" => flate_bytes.len() as i64,
+        },
+        flate_bytes,
+    ));
+    build_single_page_pdf(
+        &mut fdoc,
+        vec![("Im0", fimg_id)],
+        b"q 72 0 0 72 0 0 cm /Im0 Do Q",
+        false,
+    );
+    save_doc(&mut fdoc, &flate_in);
+
+    let rf = optimize(&flate_in, &flate_out, &OptimizeOptions::default()).unwrap();
+    assert!(!rf.kept_original);
+    assert_eq!(rf.images_optimized, 1);
+    let fout_doc = Document::load(&flate_out).unwrap();
+    let fout_stream = fout_doc.get_object(fimg_id).unwrap().as_stream().unwrap();
+    let fout_mean = mean_4ch(&decode_raw_4ch(&fout_stream.content, ZuneColorSpace::CMYK));
+    for i in 0..4 {
+        assert!(
+            (raw_mean[i] - fout_mean[i]).abs() < 4.0,
+            "Flate CMYK channel {i} inverted/drifted: in={} out={}",
+            raw_mean[i],
+            fout_mean[i]
+        );
+    }
+
+    // 3. YCCK JPEG: output YCCK planes must match input YCCK planes without inversion!
+    let ycck_in = temp.path().join("ycck_in.pdf");
+    let ycck_out = temp.path().join("ycck_out.pdf");
+    let ycck_jpeg = encode_jpeg(&base_cmyk, 400, 400, ColorType::CmykAsYcck, 95);
+    let orig_ycck_mean = mean_4ch(&decode_raw_4ch(&ycck_jpeg, ZuneColorSpace::YCCK));
+
+    let mut ydoc = Document::with_version("1.7");
+    let yimg_id = ydoc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image",
+            "Width" => 400, "Height" => 400,
+            "ColorSpace" => "DeviceCMYK", "BitsPerComponent" => 8,
+            "Decode" => vec![1.into(), 0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into(), 0.into()],
+            "Filter" => "DCTDecode",
+            "Length" => ycck_jpeg.len() as i64,
+        },
+        ycck_jpeg,
+    ));
+    build_single_page_pdf(
+        &mut ydoc,
+        vec![("Im0", yimg_id)],
+        b"q 72 0 0 72 0 0 cm /Im0 Do Q",
+        false,
+    );
+    save_doc(&mut ydoc, &ycck_in);
+
+    let ry = optimize(&ycck_in, &ycck_out, &OptimizeOptions::default()).unwrap();
+    assert!(!ry.kept_original);
+    assert_eq!(ry.images_optimized, 1);
+    let yout_doc = Document::load(&ycck_out).unwrap();
+    let yout_stream = yout_doc.get_object(yimg_id).unwrap().as_stream().unwrap();
+    let yout_mean = mean_4ch(&decode_raw_4ch(&yout_stream.content, ZuneColorSpace::YCCK));
+    for i in 0..4 {
+        assert!(
+            (orig_ycck_mean[i] - yout_mean[i]).abs() < 4.0,
+            "YCCK channel {i} drifted: in={} out={}",
+            orig_ycck_mean[i],
+            yout_mean[i]
+        );
+    }
+}
+
+#[test]
+fn skips_dct_image_with_explicit_color_transform_decode_parms() {
+    let temp = tempdir().unwrap();
+    let input = temp.path().join("in.pdf");
+    let output = temp.path().join("out.pdf");
+
+    let jpeg = encode_jpeg(&make_noisy_rgb(800, 800), 800, 800, ColorType::Rgb, 95);
+    let mut doc = Document::with_version("1.7");
+    let img_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image",
+            "Width" => 800, "Height" => 800,
+            "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+            "Filter" => "DCTDecode",
+            "DecodeParms" => dictionary! { "ColorTransform" => 0 },
+            "Length" => jpeg.len() as i64,
+        },
+        jpeg,
+    ));
+    build_single_page_pdf(
+        &mut doc,
+        vec![("Im0", img_id)],
+        b"q 144 0 0 144 0 0 cm /Im0 Do Q",
+        false,
+    );
+    save_doc(&mut doc, &input);
+
+    let report = optimize(&input, &output, &OptimizeOptions::default()).unwrap();
+    assert!(report.kept_original);
+    assert_eq!(report.images_optimized, 0);
+    assert_eq!(report.skipped_reasons.get("dct_color_transform"), Some(&1));
+    assert_eq!(fs::read(&input).unwrap(), fs::read(&output).unwrap());
 }
 
 #[test]

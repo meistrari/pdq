@@ -22,6 +22,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::Write,
+    panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
 };
 
@@ -30,7 +31,7 @@ use image::{
     imageops::{resize, FilterType},
     GrayImage, RgbImage, RgbaImage,
 };
-use jpeg_encoder::{ColorType, Encoder};
+use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use lopdf::{content::Content, Dictionary, Document, Object, ObjectId, Stream};
 use rayon::prelude::*;
 use zune_core::{
@@ -126,8 +127,8 @@ pub fn optimize(input: &Path, output: &Path, options: &OptimizeOptions) -> Resul
     let input_bytes = fs::metadata(input)?.len();
     let mut doc = load_document(input, options.password.as_deref())?;
 
-    // Phase 1: walk every page and nested Form XObject to compute the maximum
-    // effective DPI of each drawn Image XObject.
+    // Phase 1: walk every page and nested Form XObject to compute the minimum
+    // effective X/Y DPI of each drawn Image XObject across all placements.
     let dpi_map = collect_image_effective_dpi(&doc);
 
     // Collect SMask references across all drawn images so we never treat an
@@ -141,8 +142,9 @@ pub fn optimize(input: &Path, output: &Path, options: &OptimizeOptions) -> Resul
         }
     }
 
-    // Classify every reachable image and build self-contained jobs for parallel
-    // decode/resize/encode.
+    // Classify every reachable image and build lightweight jobs referencing
+    // compressed stream bytes. Decoding happens lazily inside Phase 2 so peak
+    // pixel memory is bounded by the Rayon worker pool.
     let mut ordered_ids: Vec<ObjectId> = dpi_map
         .keys()
         .copied()
@@ -152,27 +154,28 @@ pub fn optimize(input: &Path, output: &Path, options: &OptimizeOptions) -> Resul
 
     let images_total = ordered_ids.len();
     let mut skipped_reasons: BTreeMap<String, usize> = BTreeMap::new();
-    let mut jobs: Vec<OptimizationJob> = Vec::new();
+    let results: Vec<(ObjectId, std::result::Result<OptimizedImage, &'static str>)> = {
+        let mut jobs: Vec<OptimizationJob<'_>> = Vec::new();
 
-    for img_id in ordered_ids {
-        let eff_dpi = dpi_map[&img_id];
-        match prepare_job(&doc, img_id, eff_dpi, options, &smask_refcount) {
-            Ok(job) => jobs.push(job),
-            Err(reason) => {
-                *skipped_reasons.entry(reason.to_string()).or_insert(0) += 1;
+        for img_id in ordered_ids {
+            let eff_dpi = dpi_map[&img_id];
+            match prepare_job(&doc, img_id, eff_dpi, options, &smask_refcount) {
+                Ok(job) => jobs.push(job),
+                Err(reason) => {
+                    *skipped_reasons.entry(reason.to_string()).or_insert(0) += 1;
+                }
             }
         }
-    }
 
-    // Phase 2: decode, resize and encode candidate images in parallel.
-    let quality = options.quality;
-    let results: Vec<(ObjectId, std::result::Result<OptimizedImage, &'static str>)> = jobs
-        .into_par_iter()
-        .map(|job| {
-            let id = job.id;
-            (id, run_job(job, quality))
-        })
-        .collect();
+        // Phase 2: decode, resize and encode candidate images in parallel.
+        let quality = options.quality;
+        jobs.into_par_iter()
+            .map(|job| {
+                let id = job.id;
+                (id, run_job(job, quality))
+            })
+            .collect()
+    };
 
     // Phase 3: apply accepted image updates deterministically.
     let mut images_optimized = 0usize;
@@ -425,14 +428,27 @@ impl Matrix {
     }
 }
 
+/// Minimum effective resolution (in DPI) observed along the X and Y axes
+/// across all drawn placements of an Image XObject.
+///
+/// Keeping the minimum across placements ensures a shared image is never
+/// downscaled below the target resolution at its largest placement. Tracking
+/// X and Y separately ensures stretched images are only downscaled along axes
+/// that exceed the target resolution.
+#[derive(Debug, Clone, Copy)]
+struct EffectiveDpi {
+    x: f64,
+    y: f64,
+}
+
 struct TraversalState<'a> {
     doc: &'a Document,
-    dpi_map: HashMap<ObjectId, f64>,
+    dpi_map: HashMap<ObjectId, EffectiveDpi>,
     visited_forms: HashSet<ObjectId>,
     form_invocations: usize,
 }
 
-fn collect_image_effective_dpi(doc: &Document) -> HashMap<ObjectId, f64> {
+fn collect_image_effective_dpi(doc: &Document) -> HashMap<ObjectId, EffectiveDpi> {
     let mut state = TraversalState {
         doc,
         dpi_map: HashMap::new(),
@@ -544,22 +560,19 @@ impl<'a> TraversalState<'a> {
                     return;
                 }
                 let (draw_w_pt, draw_h_pt) = ctm.drawn_size_pt();
-                let x_dpi = if draw_w_pt > 1e-6 {
-                    f64::from(w) * 72.0 / draw_w_pt
-                } else {
-                    0.0
-                };
-                let y_dpi = if draw_h_pt > 1e-6 {
-                    f64::from(h) * 72.0 / draw_h_pt
-                } else {
-                    0.0
-                };
-                let eff_dpi = x_dpi.max(y_dpi);
-                if eff_dpi.is_finite() && eff_dpi > 0.0 {
+                if draw_w_pt <= 1e-6 || draw_h_pt <= 1e-6 {
+                    return;
+                }
+                let x_dpi = f64::from(w) * 72.0 / draw_w_pt;
+                let y_dpi = f64::from(h) * 72.0 / draw_h_pt;
+                if x_dpi.is_finite() && x_dpi > 0.0 && y_dpi.is_finite() && y_dpi > 0.0 {
                     self.dpi_map
                         .entry(xobj_id)
-                        .and_modify(|prev| *prev = prev.max(eff_dpi))
-                        .or_insert(eff_dpi);
+                        .and_modify(|prev| {
+                            prev.x = prev.x.min(x_dpi);
+                            prev.y = prev.y.min(y_dpi);
+                        })
+                        .or_insert(EffectiveDpi { x: x_dpi, y: y_dpi });
                 }
             }
             Some(b"Form") => {
@@ -716,25 +729,37 @@ impl ImageColorSpace {
 }
 
 #[derive(Debug, Clone)]
-enum ImageSourceData {
-    /// Raw JPEG bitstream (already inflated if originally `[/FlateDecode, /DCTDecode]`).
-    Jpeg(Vec<u8>),
-    /// Raw decoded interleaved 8-bit pixels.
-    RawPixels(Vec<u8>),
+struct StreamDecodeSpec<'a> {
+    content: &'a [u8],
+    filters: Vec<Vec<u8>>,
+    decode_parms: Vec<Option<Dictionary>>,
 }
 
 #[derive(Debug, Clone)]
-struct SmaskJob {
+enum ImageSourceData<'a> {
+    /// Raw JPEG bitstream borrowed from the loaded document.
+    Jpeg(&'a [u8]),
+    /// `[/FlateDecode, /DCTDecode]` stream to inflate inside Phase 2.
+    FlateJpeg {
+        content: &'a [u8],
+        flate_parms: Option<Dictionary>,
+    },
+    /// Flate or uncompressed 8-bit image stream to decode inside Phase 2.
+    EncodedRaw(StreamDecodeSpec<'a>),
+}
+
+#[derive(Debug, Clone)]
+struct SmaskJob<'a> {
     id: ObjectId,
     width: u32,
     height: u32,
     old_len: usize,
-    raw_pixels: Vec<u8>,
+    source: StreamDecodeSpec<'a>,
     clone_object: bool,
 }
 
 #[derive(Debug, Clone)]
-struct OptimizationJob {
+struct OptimizationJob<'a> {
     id: ObjectId,
     width: u32,
     height: u32,
@@ -742,8 +767,8 @@ struct OptimizationJob {
     new_height: u32,
     old_len: usize,
     color_space: ImageColorSpace,
-    source: ImageSourceData,
-    smask: Option<SmaskJob>,
+    source: ImageSourceData<'a>,
+    smask: Option<SmaskJob<'a>>,
 }
 
 struct SmaskUpdate {
@@ -759,13 +784,13 @@ struct OptimizedImage {
     smask: Option<SmaskUpdate>,
 }
 
-fn prepare_job(
-    doc: &Document,
+fn prepare_job<'a>(
+    doc: &'a Document,
     img_id: ObjectId,
-    eff_dpi: f64,
+    eff_dpi: EffectiveDpi,
     options: &OptimizeOptions,
     smask_refcount: &HashMap<ObjectId, usize>,
-) -> std::result::Result<OptimizationJob, &'static str> {
+) -> std::result::Result<OptimizationJob<'a>, &'static str> {
     let stream = get_stream(doc, img_id).ok_or("missing_stream")?;
     let dict = &stream.dict;
 
@@ -820,23 +845,36 @@ fn prepare_job(
         return Err("unsupported_filter");
     }
 
+    // Skip DCT streams whose /DecodeParms sets /ColorTransform (e.g. ColorTransform 0
+    // on raw RGB JPEGs without an Adobe APP14 marker), since zune-jpeg does not
+    // apply PDF's external ColorTransform override and we remove /DecodeParms.
+    if is_jpeg {
+        let dct_idx = filters.len() - 1;
+        if let Some(dct_parms) = resolve_decode_parms_at(doc, stream, dct_idx) {
+            if dct_parms.has(b"ColorTransform") {
+                return Err("dct_color_transform");
+            }
+        }
+    }
+
     // ColorSpace classification (never mutating /ColorSpace)
     let color_space = classify_colorspace(doc, dict)?;
 
     let old_len = stream.content.len();
     let target = f64::from(options.dpi);
+    let max_axis_dpi = eff_dpi.x.max(eff_dpi.y);
 
     // Hysteresis and Flate->JPEG eligibility
     let need_resize = if is_jpeg {
-        if eff_dpi <= target * JPEG_HYSTERESIS_FACTOR {
+        if max_axis_dpi <= target * JPEG_HYSTERESIS_FACTOR {
             return Err("already_compressed_within_hysteresis");
         }
         true
     } else {
         let heavy_flate = old_len > HEAVY_FLATE_THRESHOLD_BYTES
             && matches!(color_space, ImageColorSpace::Rgb | ImageColorSpace::Gray);
-        let resize_needed =
-            eff_dpi > target * JPEG_HYSTERESIS_FACTOR || (heavy_flate && eff_dpi > target);
+        let resize_needed = max_axis_dpi > target * JPEG_HYSTERESIS_FACTOR
+            || (heavy_flate && max_axis_dpi > target);
         if !resize_needed && !heavy_flate {
             return Err("already_small_within_dpi");
         }
@@ -844,9 +882,10 @@ fn prepare_job(
     };
 
     let (new_width, new_height) = if need_resize {
-        let scale = target / eff_dpi;
-        let nw = ((f64::from(width) * scale).round() as u32).clamp(1, width);
-        let nh = ((f64::from(height) * scale).round() as u32).clamp(1, height);
+        let scale_x = (target / eff_dpi.x).min(1.0);
+        let scale_y = (target / eff_dpi.y).min(1.0);
+        let nw = ((f64::from(width) * scale_x).round() as u32).clamp(1, width);
+        let nh = ((f64::from(height) * scale_y).round() as u32).clamp(1, height);
         (nw, nh)
     } else {
         (width, height)
@@ -865,35 +904,33 @@ fn prepare_job(
         return Err("explicit_mask");
     }
 
-    // If resizing and image has /SMask, prepare SMask resize job up front.
-    // If SMask cannot be decoded/resized safely, skip the parent image.
+    // Validate expected pixel buffer size up front so overflow fails fast.
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(color_space.channels()))
+        .ok_or("dimension_overflow")?;
+
+    // If resizing and image has /SMask, prepare a lazy SMask decode/resize job.
+    // If SMask metadata is invalid or decoding fails in Phase 2, skip the parent.
     let smask = if will_resize && dict.has(b"SMask") {
         Some(prepare_smask_job(doc, dict, smask_refcount)?)
     } else {
         None
     };
 
-    // Extract source data for Phase 2.
+    // Keep only compressed bytes + decode metadata; actual decompression runs in
+    // Phase 2 so peak memory stays bounded by the worker pool.
     let source = if is_jpeg {
         if filters.len() == 1 {
-            ImageSourceData::Jpeg(stream.content.clone())
+            ImageSourceData::Jpeg(&stream.content)
         } else {
-            // [/FlateDecode, /DCTDecode]
-            let params = resolve_decode_parms_at(doc, stream, 0);
-            let inflated = decode_filter(b"FlateDecode", &stream.content, params.as_ref())
-                .map_err(|_| "flate_dct_decode_error")?;
-            ImageSourceData::Jpeg(inflated)
+            ImageSourceData::FlateJpeg {
+                content: &stream.content,
+                flate_parms: resolve_decode_parms_at(doc, stream, 0),
+            }
         }
     } else {
-        let raw = decode_pdf_stream(doc, stream).map_err(|_| "stream_decode_error")?;
-        let expected = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|px| px.checked_mul(color_space.channels()))
-            .ok_or("dimension_overflow")?;
-        if raw.len() < expected {
-            return Err("truncated_pixel_data");
-        }
-        ImageSourceData::RawPixels(raw[..expected].to_vec())
+        ImageSourceData::EncodedRaw(build_stream_decode_spec(doc, stream, filters))
     };
 
     Ok(OptimizationJob {
@@ -909,11 +946,11 @@ fn prepare_job(
     })
 }
 
-fn prepare_smask_job(
-    doc: &Document,
+fn prepare_smask_job<'a>(
+    doc: &'a Document,
     parent_dict: &Dictionary,
     smask_refcount: &HashMap<ObjectId, usize>,
-) -> std::result::Result<SmaskJob, &'static str> {
+) -> std::result::Result<SmaskJob<'a>, &'static str> {
     let Object::Reference(smask_id) = parent_dict.get(b"SMask").map_err(|_| "smask_invalid")?
     else {
         return Err("smask_not_indirect");
@@ -936,13 +973,11 @@ fn prepare_smask_job(
         }
     }
 
-    let raw = decode_pdf_stream(doc, smask_stream).map_err(|_| "smask_decode_error")?;
-    let expected = (sw as usize)
+    (sw as usize)
         .checked_mul(sh as usize)
         .ok_or("smask_dimension_overflow")?;
-    if raw.len() < expected {
-        return Err("smask_truncated");
-    }
+    let filters = resolve_filters(doc, smask_stream).ok_or("smask_decode_error")?;
+    let source = build_stream_decode_spec(doc, smask_stream, filters);
 
     let clone_object = smask_refcount.get(smask_id).copied().unwrap_or(0) > 1;
 
@@ -951,7 +986,7 @@ fn prepare_smask_job(
         width: sw,
         height: sh,
         old_len: smask_stream.content.len(),
-        raw_pixels: raw[..expected].to_vec(),
+        source,
         clone_object,
     })
 }
@@ -1004,12 +1039,32 @@ fn classify_colorspace(
     }
 }
 
-fn run_job(job: OptimizationJob, quality: u8) -> std::result::Result<OptimizedImage, &'static str> {
+fn run_job(
+    job: OptimizationJob<'_>,
+    quality: u8,
+) -> std::result::Result<OptimizedImage, &'static str> {
     let (pixels, encode_color_type) = match job.source {
         ImageSourceData::Jpeg(jpeg_bytes) => {
-            decode_jpeg(&jpeg_bytes, job.width, job.height, job.color_space)?
+            decode_jpeg(jpeg_bytes, job.width, job.height, job.color_space)?
         }
-        ImageSourceData::RawPixels(raw) => {
+        ImageSourceData::FlateJpeg {
+            content,
+            flate_parms,
+        } => {
+            let inflated = decode_filter(b"FlateDecode", content, flate_parms.as_ref())
+                .map_err(|_| "flate_dct_decode_error")?;
+            decode_jpeg(&inflated, job.width, job.height, job.color_space)?
+        }
+        ImageSourceData::EncodedRaw(spec) => {
+            let mut raw = decode_stream_spec(&spec).map_err(|_| "stream_decode_error")?;
+            let expected = (job.width as usize)
+                .checked_mul(job.height as usize)
+                .and_then(|px| px.checked_mul(job.color_space.channels()))
+                .ok_or("dimension_overflow")?;
+            if raw.len() < expected {
+                return Err("truncated_pixel_data");
+            }
+            raw.truncate(expected);
             let color_type = match job.color_space {
                 ImageColorSpace::Gray => ColorType::Luma,
                 ImageColorSpace::Rgb => ColorType::Rgb,
@@ -1019,7 +1074,7 @@ fn run_job(job: OptimizationJob, quality: u8) -> std::result::Result<OptimizedIm
         }
     };
 
-    let resized_pixels = if job.new_width != job.width || job.new_height != job.height {
+    let mut resized_pixels = if job.new_width != job.width || job.new_height != job.height {
         resize_pixels(
             pixels,
             job.width,
@@ -1032,6 +1087,18 @@ fn run_job(job: OptimizationJob, quality: u8) -> std::result::Result<OptimizedIm
         pixels
     };
 
+    // `jpeg-encoder`'s `ColorType::Cmyk` writes `255 - sample` per channel into
+    // the JPEG stream (unlike `ColorType::Ycck`, which writes samples verbatim).
+    // Both `zune-jpeg` (`ZuneColorSpace::CMYK`) and PDF Flate/raw CMYK streams
+    // give us raw stored channel values matching the PDF's `/Decode` array, so
+    // pre-invert before encoding to preserve exact sample values without flipping
+    // colors.
+    if encode_color_type == ColorType::Cmyk {
+        for byte in &mut resized_pixels {
+            *byte = 255 - *byte;
+        }
+    }
+
     let jpeg_bytes = encode_jpeg(
         &resized_pixels,
         job.new_width as u16,
@@ -1041,8 +1108,17 @@ fn run_job(job: OptimizationJob, quality: u8) -> std::result::Result<OptimizedIm
     )?;
 
     let (smask_update, old_smask_len, new_smask_len) = if let Some(smask) = job.smask {
+        let mut smask_raw = decode_stream_spec(&smask.source).map_err(|_| "smask_decode_error")?;
+        let expected = (smask.width as usize)
+            .checked_mul(smask.height as usize)
+            .ok_or("smask_dimension_overflow")?;
+        if smask_raw.len() < expected {
+            return Err("smask_truncated");
+        }
+        smask_raw.truncate(expected);
+
         let resized_smask = resize_pixels(
-            smask.raw_pixels,
+            smask_raw,
             smask.width,
             smask.height,
             job.new_width,
@@ -1087,6 +1163,18 @@ fn run_job(job: OptimizationJob, quality: u8) -> std::result::Result<OptimizedIm
 }
 
 fn decode_jpeg(
+    bytes: &[u8],
+    expected_w: u32,
+    expected_h: u32,
+    cs: ImageColorSpace,
+) -> std::result::Result<(Vec<u8>, ColorType), &'static str> {
+    catch_unwind(AssertUnwindSafe(|| {
+        decode_jpeg_inner(bytes, expected_w, expected_h, cs)
+    }))
+    .unwrap_or(Err("jpeg_decode_panic"))
+}
+
+fn decode_jpeg_inner(
     bytes: &[u8],
     expected_w: u32,
     expected_h: u32,
@@ -1162,7 +1250,15 @@ fn encode_jpeg(
 ) -> std::result::Result<Vec<u8>, &'static str> {
     let mut buf = Vec::new();
     let mut encoder = Encoder::new(&mut buf, quality);
-    encoder.set_optimized_huffman_tables(true);
+    if matches!(color_type, ColorType::Cmyk | ColorType::Ycck) {
+        // Use 4:4:4 interleaved baseline for 4-channel CMYK/YCCK streams:
+        // `jpeg-encoder` switches to multi-scan non-interleaved output when
+        // optimized Huffman tables are enabled, which triggers IDCT panics
+        // and edge-padding drift in `zune-jpeg` 0.5.15 for CMYK.
+        encoder.set_sampling_factor(SamplingFactor::F_1_1);
+    } else {
+        encoder.set_optimized_huffman_tables(true);
+    }
     encoder
         .encode(pixels, width, height, color_type)
         .map_err(|_| "jpeg_encode_error")?;
@@ -1247,17 +1343,36 @@ fn resolve_decode_parms_at(doc: &Document, stream: &Stream, index: usize) -> Opt
     }
 }
 
+fn build_stream_decode_spec<'a>(
+    doc: &Document,
+    stream: &'a Stream,
+    filters: Vec<Vec<u8>>,
+) -> StreamDecodeSpec<'a> {
+    let decode_parms = (0..filters.len())
+        .map(|index| resolve_decode_parms_at(doc, stream, index))
+        .collect();
+    StreamDecodeSpec {
+        content: &stream.content,
+        filters,
+        decode_parms,
+    }
+}
+
+fn decode_stream_spec(spec: &StreamDecodeSpec<'_>) -> lopdf::Result<Vec<u8>> {
+    if spec.filters.is_empty() {
+        return Ok(spec.content.to_vec());
+    }
+    let mut output = spec.content.to_vec();
+    for (filter, params) in spec.filters.iter().zip(spec.decode_parms.iter()) {
+        output = decode_filter(filter, &output, params.as_ref())?;
+    }
+    Ok(output)
+}
+
 fn decode_pdf_stream(doc: &Document, stream: &Stream) -> lopdf::Result<Vec<u8>> {
     let Some(filters) = resolve_filters(doc, stream) else {
         return Err(lopdf::Error::Unimplemented("decompression algorithms"));
     };
-    if filters.is_empty() {
-        return Ok(stream.content.clone());
-    }
-    let mut output = stream.content.clone();
-    for (index, filter) in filters.iter().enumerate() {
-        let params = resolve_decode_parms_at(doc, stream, index);
-        output = decode_filter(filter, &output, params.as_ref())?;
-    }
-    Ok(output)
+    let spec = build_stream_decode_spec(doc, stream, filters);
+    decode_stream_spec(&spec)
 }
