@@ -99,6 +99,9 @@ pdq outline input.pdf
 # A content fingerprint per page as JSON (find the same page in other files)
 pdq fingerprint input.pdf
 
+# Reduce file size by downscaling oversized images (default: 200 DPI, quality 85)
+pdq optimize input.pdf -o optimized.pdf
+
 # Rasterize to PNG at 300 DPI
 pdq render --output 'page-%d.png' --dpi 300 --pages 1-10 input.pdf
 
@@ -291,6 +294,25 @@ fonts) can still differ. Work is bounded: decoded content is capped at
 128 MiB per page or form and inflated data at 512 MiB per stream; past a cap
 the bytes are hashed undecoded, which can only make equal pages differ. Compare fingerprints only within one `version`;
 any change to what is hashed bumps it.
+
+### `pdq optimize` — reduce PDF file size
+
+```sh
+pdq optimize input.pdf -o output.pdf [--dpi 200] [--quality 85] [--password PW] [--json]
+```
+
+Downscales oversized raster images and re-encodes heavy lossless (`/FlateDecode`)
+8-bit RGB/Gray images as JPEG while preserving text layers, vectors, color
+profiles (`/ICCBased`, `/DeviceCMYK`, `/DeviceRGB`, `/DeviceGray`), `/Decode`
+arrays, and soft masks (`/SMask`).
+
+Existing JPEG (`/DCTDecode`) images use a 1.25× hysteresis margin (only
+downscaled above `dpi * 1.25`) to avoid double lossy compression on text and
+tables. Bi-level/1-bit images, CCITT, JBIG2, JPEG2000 (`/JPXDecode`),
+`/Indexed`, `/DeviceN`, `/Separation`, and images with explicit `/Mask` during
+resize are left untouched. Both per-image and global size guards ensure the
+output is never larger than the input; when nothing shrinks, the original file
+is copied intact.
 
 ### `pdq render` — rasterize to PNG
 
