@@ -1,16 +1,12 @@
-# `pdq-wasm`
+# `@meistrari/pdq`
 
-WebAssembly bindings for [`pdq`](../..), compiled to `wasm32-unknown-unknown` via `wasm-bindgen` for running PDF operations directly in the browser on `Uint8Array` buffers.
+WebAssembly bindings for [`pdq`](https://github.com/meistrari/pdq), compiled to `wasm32-unknown-unknown` via `wasm-bindgen` for running PDF operations directly in the browser on `Uint8Array` buffers.
 
-## Build
+## Install
 
 ```sh
-rustup target add wasm32-unknown-unknown
-cd crates/pdq-wasm
-wasm-pack build --target web --release
+npm install @meistrari/pdq
 ```
-
-This generates `crates/pdq-wasm/pkg/` with `pdq_wasm.js`, `pdq_wasm_bg.wasm`, and TypeScript definitions (`pdq_wasm.d.ts`).
 
 ## Browser usage
 
@@ -26,7 +22,7 @@ import init, {
   renderPages,
   split,
   splitPages,
-} from "./pkg/pdq_wasm.js";
+} from "@meistrari/pdq";
 
 await init();
 
@@ -58,9 +54,15 @@ const optimized = optimize(pdfBytes, 200, 85); // { pdf, report }
 - `merge(inputs: MergeInput[], password?: string): Uint8Array`
 - `optimize(input: Uint8Array, dpi?: number, quality?: number, password?: string): OptimizeOutput`
 
-## Browser verification
+## Building from source
 
-After building `pkg/` with `wasm-pack build --target web --release`, run the headless Chromium test harness:
+```sh
+rustup target add wasm32-unknown-unknown
+wasm-pack build crates/pdq-wasm --target web --release --no-gitignore
+node crates/pdq-wasm/scripts/prepare-pkg.mjs
+```
+
+After building `crates/pdq-wasm/pkg/`, run the headless Chromium test harness:
 
 ```sh
 node crates/pdq-wasm/tests/browser.mjs

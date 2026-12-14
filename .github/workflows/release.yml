@@ -14,14 +14,17 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Check tag matches Cargo.toml version
+      - name: Check tag matches Cargo.toml versions
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
-          CARGO_VERSION="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
-          if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $CARGO_VERSION" >&2
-            exit 1
-          fi
+          METADATA="$(cargo metadata --no-deps --format-version 1)"
+          for pkg in pdq pdq-wasm; do
+            PKG_VERSION="$(echo "$METADATA" | jq -r --arg name "$pkg" '.packages[] | select(.name == $name) | .version')"
+            if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+              echo "Tag $GITHUB_REF_NAME does not match $pkg version '$PKG_VERSION'" >&2
+              exit 1
+            fi
+          done
 
       - name: Install qpdf (test validator)
         run: sudo apt-get update && sudo apt-get install -y qpdf
@@ -36,6 +39,9 @@ jobs:
       # The release binaries are built with type3-metrics.
       - name: Run text tests with Type3 metrics
         run: cargo test --features type3-metrics --lib --test text
+
+      - name: Run pdq-wasm tests
+        run: cargo test -p pdq-wasm
 
   build:
     name: Build (${{ matrix.target }})
@@ -159,6 +165,64 @@ jobs:
         run: cargo publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  publish-npm:
+    name: Publish @meistrari/pdq to npm
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Check if version is already on npm
+        id: check
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$(npm view "@meistrari/pdq@$VERSION" version 2>/dev/null || true)" = "$VERSION" ]; then
+            echo "Version $VERSION already published on npm; skipping." >&2
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.check.outputs.published == 'false'
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.check.outputs.published == 'false'
+        with:
+          key: wasm32-unknown-unknown
+
+      - uses: taiki-e/install-action@v2
+        if: steps.check.outputs.published == 'false'
+        with:
+          tool: wasm-pack
+
+      - name: Build WASM npm package
+        if: steps.check.outputs.published == 'false'
+        run: |
+          wasm-pack build crates/pdq-wasm --target web --release --no-gitignore
+          node crates/pdq-wasm/scripts/prepare-pkg.mjs --expect-version "${GITHUB_REF_NAME#v}"
+
+      - name: Publish to npm
+        if: steps.check.outputs.published == 'false'
+        working-directory: crates/pdq-wasm/pkg
+        run: |
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            export NODE_AUTH_TOKEN="$NPM_TOKEN"
+          fi
+          npm publish --access public --provenance
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   release:
     name: Publish GitHub release
