@@ -41,6 +41,7 @@
 
 use std::path::Path;
 
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 
 use crate::{PdfOpsError, Result};
@@ -56,6 +57,7 @@ use crate::{PdfOpsError, Result};
 /// `cargo test` (and every library consumer building in the default profile)
 /// accepting files at the cap that then aborted the process, which is exactly
 /// the failure [`guard_nesting_depth`] exists to prevent.
+#[cfg(not(target_arch = "wasm32"))]
 const BYTES_PER_NESTING_LEVEL: usize = if cfg!(debug_assertions) { 2560 } else { 512 };
 
 /// Nesting depth [`guard_nesting_depth`] refuses.
@@ -67,12 +69,16 @@ const BYTES_PER_NESTING_LEVEL: usize = if cfg!(debug_assertions) { 2560 } else {
 /// bomb itself is 68,467.
 #[cfg(target_pointer_width = "64")]
 const MAX_NESTING_DEPTH: usize = 262_144;
+/// WebAssembly runs on a single ~1 MiB stack and cannot spawn deeper worker
+/// threads, so cap nesting conservatively enough to stay inside that budget.
+#[cfg(target_arch = "wasm32")]
+const MAX_NESTING_DEPTH: usize = if cfg!(debug_assertions) { 256 } else { 1_024 };
 /// A 32-bit address space cannot spare a multi-hundred-MiB stack per thread,
 /// and `render` reserves one per rayon worker, so the cap is far lower there.
 /// A file nesting between this and the 64-bit cap is therefore accepted on
 /// 64-bit and rejected on 32-bit — including
 /// `corpus/qpdf-qtest/0413-issue-202.pdf`.
-#[cfg(not(target_pointer_width = "64"))]
+#[cfg(all(not(target_pointer_width = "64"), not(target_arch = "wasm32")))]
 const MAX_NESTING_DEPTH: usize = 4_096;
 
 /// Stack for the thread hayro runs on: twice what [`MAX_NESTING_DEPTH`] levels
@@ -84,6 +90,7 @@ const MAX_NESTING_DEPTH: usize = 4_096;
 /// so the spawn is ~50 us and untouched pages never reach RSS. Actually
 /// *using* it is not free: a file that needs 300,000 levels really does commit
 /// ~150 MiB, so the fix trades an abort for a large transient allocation.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const HAYRO_STACK_SIZE: usize = 2 * MAX_NESTING_DEPTH * BYTES_PER_NESTING_LEVEL;
 
 /// Run `f` on a thread with [`HAYRO_STACK_SIZE`] of stack.
@@ -93,20 +100,30 @@ pub(crate) const HAYRO_STACK_SIZE: usize = 2 * MAX_NESTING_DEPTH * BYTES_PER_NES
 /// than converted to an error: callers (and `tests/corpus.rs`) classify
 /// panics differently from failures, and laundering them here would hide
 /// every future hayro panic behind a benign-looking `Err`.
+///
+/// On `wasm32` there are no OS threads, so `f` runs inline on the caller's
+/// stack (which [`guard_nesting_depth`] bounds with the wasm cap).
 pub(crate) fn with_deep_stack<T, F>(f: F) -> Result<T>
 where
     T: Send,
     F: FnOnce() -> Result<T> + Send,
 {
-    std::thread::scope(|scope| {
-        let handle = std::thread::Builder::new()
-            .name("pdq-hayro".to_string())
-            .stack_size(HAYRO_STACK_SIZE)
-            .spawn_scoped(scope, f)?;
-        handle
-            .join()
-            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-    })
+    #[cfg(target_arch = "wasm32")]
+    {
+        f()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::scope(|scope| {
+            let handle = std::thread::Builder::new()
+                .name("pdq-hayro".to_string())
+                .stack_size(HAYRO_STACK_SIZE)
+                .spawn_scoped(scope, f)?;
+            handle
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+        })
+    }
 }
 
 /// Reject a file whose *literal* `<<`/`>>` nesting exceeds what the hayro
@@ -174,21 +191,28 @@ pub(crate) fn guard_nesting_depth(data: &[u8], input: &Path) -> Result<()> {
 /// Each chunk owns the positions inside it and reads one byte past its end,
 /// so chunking changes nothing about the result — only how fast it arrives.
 fn count_open_digraphs(data: &[u8]) -> usize {
-    /// Below this, one thread beats the cost of waking rayon's pool.
-    const PARALLEL_MIN_LEN: usize = 4 << 20;
-
-    if data.len() < PARALLEL_MIN_LEN {
-        return count_open_digraphs_in(data, 0, data.len());
+    #[cfg(target_arch = "wasm32")]
+    {
+        count_open_digraphs_in(data, 0, data.len())
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        /// Below this, one thread beats the cost of waking rayon's pool.
+        const PARALLEL_MIN_LEN: usize = 4 << 20;
 
-    let chunk = data.len().div_ceil(rayon::current_num_threads().max(1));
-    (0..data.len().div_ceil(chunk))
-        .into_par_iter()
-        .map(|index| {
-            let start = index * chunk;
-            count_open_digraphs_in(data, start, (start + chunk).min(data.len()))
-        })
-        .sum()
+        if data.len() < PARALLEL_MIN_LEN {
+            return count_open_digraphs_in(data, 0, data.len());
+        }
+
+        let chunk = data.len().div_ceil(rayon::current_num_threads().max(1));
+        (0..data.len().div_ceil(chunk))
+            .into_par_iter()
+            .map(|index| {
+                let start = index * chunk;
+                count_open_digraphs_in(data, start, (start + chunk).min(data.len()))
+            })
+            .sum()
+    }
 }
 
 fn count_open_digraphs_in(data: &[u8], start: usize, end: usize) -> usize {

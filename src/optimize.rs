@@ -33,6 +33,7 @@ use image::{
 };
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use lopdf::{content::Content, Dictionary, Document, Object, ObjectId, Stream};
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use zune_core::{
     bytestream::ZCursor, colorspace::ColorSpace as ZuneColorSpace, options::DecoderOptions,
@@ -41,7 +42,7 @@ use zune_jpeg::JpegDecoder;
 
 use crate::{
     filter::{canonical_filter_name, decode_filter},
-    load::load_document,
+    load::{load_document, load_document_from_bytes},
     scan::strip_comments,
     PdfOpsError, Result,
 };
@@ -120,13 +121,46 @@ impl OptimizeReport {
     }
 }
 
+/// Output of [`optimize_from_bytes`]: the resulting PDF bytes together with the
+/// optimization report. When [`OptimizeReport::kept_original`] is `true`, `pdf`
+/// contains a copy of the original input bytes unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptimizeBytesOutput {
+    pub pdf: Vec<u8>,
+    pub report: OptimizeReport,
+}
+
 /// Optimize `input` and write the result to `output`.
 pub fn optimize(input: &Path, output: &Path, options: &OptimizeOptions) -> Result<OptimizeReport> {
     validate_options(options)?;
 
     let input_bytes = fs::metadata(input)?.len();
-    let mut doc = load_document(input, options.password.as_deref())?;
+    let doc = load_document(input, options.password.as_deref())?;
+    let (out_buf, report) = optimize_document(doc, input_bytes, options)?;
+    match out_buf {
+        Some(bytes) => fs::write(output, &bytes)?,
+        None => copy_original_if_needed(input, output)?,
+    }
+    Ok(report)
+}
 
+/// Like [`optimize`], but takes an in-memory PDF instead of file paths and
+/// returns the resulting PDF bytes alongside the [`OptimizeReport`].
+pub fn optimize_from_bytes(input: &[u8], options: &OptimizeOptions) -> Result<OptimizeBytesOutput> {
+    validate_options(options)?;
+
+    let input_bytes = input.len() as u64;
+    let doc = load_document_from_bytes(input, options.password.as_deref())?;
+    let (out_buf, report) = optimize_document(doc, input_bytes, options)?;
+    let pdf = out_buf.unwrap_or_else(|| input.to_vec());
+    Ok(OptimizeBytesOutput { pdf, report })
+}
+
+fn optimize_document(
+    mut doc: Document,
+    input_bytes: u64,
+    options: &OptimizeOptions,
+) -> Result<(Option<Vec<u8>>, OptimizeReport)> {
     // Phase 1: walk every page and nested Form XObject to compute the minimum
     // effective X/Y DPI of each drawn Image XObject across all placements.
     let dpi_map = collect_image_effective_dpi(&doc);
@@ -167,14 +201,28 @@ pub fn optimize(input: &Path, output: &Path, options: &OptimizeOptions) -> Resul
             }
         }
 
-        // Phase 2: decode, resize and encode candidate images in parallel.
+        // Phase 2: decode, resize and encode candidate images in parallel on
+        // native targets, or sequentially on wasm32 where threads are unavailable.
         let quality = options.quality;
-        jobs.into_par_iter()
+        #[cfg(target_arch = "wasm32")]
+        let outcomes = jobs
+            .into_iter()
             .map(|job| {
                 let id = job.id;
                 (id, run_job(job, quality))
             })
-            .collect()
+            .collect();
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let outcomes = jobs
+            .into_par_iter()
+            .map(|job| {
+                let id = job.id;
+                (id, run_job(job, quality))
+            })
+            .collect();
+
+        outcomes
     };
 
     // Phase 3: apply accepted image updates deterministically.
@@ -242,20 +290,22 @@ pub fn optimize(input: &Path, output: &Path, options: &OptimizeOptions) -> Resul
 
     let images_skipped = images_total.saturating_sub(images_optimized);
 
-    // Global no-op guard: if nothing was optimized, copy the original file
-    // intact without rewriting it through lopdf.
+    // Global no-op guard: if nothing was optimized, preserve the original bytes
+    // intact without rewriting through lopdf.
     if images_optimized == 0 {
-        copy_original_if_needed(input, output)?;
-        return Ok(OptimizeReport {
-            input_bytes,
-            output_bytes: input_bytes,
-            images_total,
-            images_optimized: 0,
-            images_skipped,
-            smasks_resized: 0,
-            kept_original: true,
-            skipped_reasons,
-        });
+        return Ok((
+            None,
+            OptimizeReport {
+                input_bytes,
+                output_bytes: input_bytes,
+                images_total,
+                images_optimized: 0,
+                images_skipped,
+                smasks_resized: 0,
+                kept_original: true,
+                skipped_reasons,
+            },
+        ));
     }
 
     // Safely compress any uncompressed non-Metadata streams before saving.
@@ -266,30 +316,35 @@ pub fn optimize(input: &Path, output: &Path, options: &OptimizeOptions) -> Resul
 
     // Global size guard: never emit a file larger than or equal to the input.
     if (out_buf.len() as u64) >= input_bytes {
-        copy_original_if_needed(input, output)?;
-        return Ok(OptimizeReport {
-            input_bytes,
-            output_bytes: input_bytes,
-            images_total,
-            images_optimized: 0,
-            images_skipped: images_total,
-            smasks_resized: 0,
-            kept_original: true,
-            skipped_reasons,
-        });
+        return Ok((
+            None,
+            OptimizeReport {
+                input_bytes,
+                output_bytes: input_bytes,
+                images_total,
+                images_optimized: 0,
+                images_skipped: images_total,
+                smasks_resized: 0,
+                kept_original: true,
+                skipped_reasons,
+            },
+        ));
     }
 
-    fs::write(output, &out_buf)?;
-    Ok(OptimizeReport {
-        input_bytes,
-        output_bytes: out_buf.len() as u64,
-        images_total,
-        images_optimized,
-        images_skipped,
-        smasks_resized,
-        kept_original: false,
-        skipped_reasons,
-    })
+    let output_bytes = out_buf.len() as u64;
+    Ok((
+        Some(out_buf),
+        OptimizeReport {
+            input_bytes,
+            output_bytes,
+            images_total,
+            images_optimized,
+            images_skipped,
+            smasks_resized,
+            kept_original: false,
+            skipped_reasons,
+        },
+    ))
 }
 
 /// Serialize an [`OptimizeReport`] as JSON.

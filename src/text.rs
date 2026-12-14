@@ -60,6 +60,7 @@ const WORD_GAP_MIN: f64 = 0.1;
 /// Widest gap still treated as an in-flow word space (pdf.js's
 /// `SPACE_IN_FLOW_MAX_FACTOR`); anything wider starts a new run.
 const WORD_GAP_MAX: f64 = 0.6;
+const MEMORY_INPUT_LABEL: &str = "<memory>";
 
 #[derive(Debug, Clone)]
 pub struct ExtractTextOptions {
@@ -118,13 +119,29 @@ pub struct PageText {
 }
 
 pub fn extract_text(input: &Path, options: &ExtractTextOptions) -> Result<Vec<PageText>> {
-    with_deep_stack(|| extract_text_inner(input, options))
+    with_deep_stack(|| {
+        let data = fs::read(input)?;
+        extract_text_from_vec(data, options, input)
+    })
 }
 
-fn extract_text_inner(input: &Path, options: &ExtractTextOptions) -> Result<Vec<PageText>> {
-    let data = fs::read(input)?;
-    guard_nesting_depth(&data, input)?;
-    let pdf = load_pdf(data, options.password.as_deref(), input)?;
+/// Like [`extract_text`], but takes an in-memory PDF instead of a file path.
+pub fn extract_text_from_bytes(
+    input: &[u8],
+    options: &ExtractTextOptions,
+) -> Result<Vec<PageText>> {
+    with_deep_stack(|| {
+        extract_text_from_vec(input.to_vec(), options, Path::new(MEMORY_INPUT_LABEL))
+    })
+}
+
+fn extract_text_from_vec(
+    data: Vec<u8>,
+    options: &ExtractTextOptions,
+    label: &Path,
+) -> Result<Vec<PageText>> {
+    guard_nesting_depth(&data, label)?;
+    let pdf = load_pdf(data, options.password.as_deref(), label)?;
     let pages = pdf.pages();
 
     let selected = match &options.pages {

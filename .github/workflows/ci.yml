@@ -33,6 +33,27 @@ jobs:
       - name: Check without default features
         run: cargo check --no-default-features --all-targets
 
+  wasm:
+    name: WebAssembly
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check core library for wasm32-unknown-unknown
+        run: cargo check --target wasm32-unknown-unknown --lib
+
+      - name: Check pdq-wasm for wasm32-unknown-unknown
+        run: cargo check --target wasm32-unknown-unknown -p pdq-wasm
+
+      - name: Test pdq-wasm crate
+        run: cargo test -p pdq-wasm
+
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

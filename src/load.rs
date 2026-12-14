@@ -20,12 +20,24 @@ use crate::{
 /// unencrypted.
 pub(crate) fn load_document(path: &Path, password: Option<&str>) -> Result<Document> {
     let mmap = map_file(path)?;
+    load_document_from_slice(&mmap, path, password)
+}
+
+pub(crate) fn load_document_from_bytes(bytes: &[u8], password: Option<&str>) -> Result<Document> {
+    load_document_from_slice(bytes, Path::new("<memory>"), password)
+}
+
+fn load_document_from_slice(
+    bytes: &[u8],
+    label: &Path,
+    password: Option<&str>,
+) -> Result<Document> {
     let document = Document::load_mem_with_options(
-        &mmap,
+        bytes,
         load_options(password, Some(normalize_filter_names_for_lopdf_load)),
     )
-    .map_err(|err| decorate_load_error(err, path))?;
-    ensure_decrypted(&document, path)?;
+    .map_err(|err| decorate_load_error(err, label))?;
+    ensure_decrypted(&document, label)?;
     if document.page_iter().next().is_none() {
         return Err(PdfOpsError::Range(PageRangeError::NoPages));
     }
