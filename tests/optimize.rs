@@ -705,8 +705,9 @@ fn decode_raw_4ch(bytes: &[u8], out_cs: ZuneColorSpace) -> Vec<u8> {
 
 fn mean_4ch(pixels: &[u8]) -> [f64; 4] {
     let mut sums = [0.0_f64; 4];
-    let n = (pixels.len() / 4) as f64;
-    for px in pixels.chunks_exact(4) {
+    let (chunks, _) = pixels.as_chunks::<4>();
+    let n = chunks.len() as f64;
+    for px in chunks {
         for i in 0..4 {
             sums[i] += f64::from(px[i]);
         }
