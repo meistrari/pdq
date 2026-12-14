@@ -319,13 +319,22 @@ async function run() {
     assert(noop.report.keptOriginal === true, "text-only PDF should keep original");
     assert(noop.pdf.length === textSimple.length, "no-op optimize must preserve original length");
 
-    let threw = false;
-    try {
-      optimize(textSimple, 10);
-    } catch {
-      threw = true;
+    for (const [label, args] of [
+      ["dpi below min", [10]],
+      ["negative dpi", [-1]],
+      ["fractional dpi", [150.5]],
+      ["quality above u8 max (300)", [200, 300]],
+      ["quality 256", [200, 256]],
+      ["fractional quality", [200, 80.5]],
+    ]) {
+      let threw = false;
+      try {
+        optimize(textSimple, ...args);
+      } catch {
+        threw = true;
+      }
+      assert(threw, "invalid optimize option (" + label + ") must throw");
     }
-    assert(threw, "invalid dpi must throw");
   });
 
   return { ok: true, version: version(), results };

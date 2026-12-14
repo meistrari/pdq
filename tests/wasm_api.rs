@@ -325,15 +325,15 @@ fn byte_optimize_matches_path_api_and_guards_noop_and_options() {
     assert_eq!(mem_out.report, file_report);
     assert_eq!(mem_out.pdf, fs::read(&out_path).unwrap());
 
-    // No-op guard on text-only PDF keeps original bytes intact.
-    let text_pdf = fs::read(fixture("text-simple.pdf")).unwrap();
-    let noop = optimize_from_bytes(&text_pdf, &OptimizeOptions::default()).unwrap();
+    // No-op guard on image-free PDF keeps original bytes intact.
+    let no_image_pdf = fs::read(fixture("11-pages.pdf")).unwrap();
+    let noop = optimize_from_bytes(&no_image_pdf, &OptimizeOptions::default()).unwrap();
     assert!(noop.report.kept_original);
-    assert_eq!(noop.pdf, text_pdf);
+    assert_eq!(noop.pdf, no_image_pdf);
 
     // Invalid options are rejected.
     assert!(optimize_from_bytes(
-        &text_pdf,
+        &no_image_pdf,
         &OptimizeOptions {
             dpi: 10,
             ..OptimizeOptions::default()
@@ -341,7 +341,7 @@ fn byte_optimize_matches_path_api_and_guards_noop_and_options() {
     )
     .is_err());
     assert!(optimize_from_bytes(
-        &text_pdf,
+        &no_image_pdf,
         &OptimizeOptions {
             quality: 0,
             ..OptimizeOptions::default()

@@ -333,16 +333,46 @@ pub fn merge(
     Ok(uint8_array(&merged))
 }
 
+fn parse_optimize_dpi(raw: Option<f64>) -> Result<u32, String> {
+    let Some(value) = raw else {
+        return Ok(pdq::DEFAULT_DPI);
+    };
+    if !value.is_finite()
+        || value.fract() != 0.0
+        || value < f64::from(pdq::MIN_DPI)
+        || value > f64::from(pdq::MAX_DPI)
+    {
+        return Err(format!(
+            "optimize dpi must be an integer between {} and {}, got {value}",
+            pdq::MIN_DPI,
+            pdq::MAX_DPI
+        ));
+    }
+    Ok(value as u32)
+}
+
+fn parse_optimize_quality(raw: Option<f64>) -> Result<u8, String> {
+    let Some(value) = raw else {
+        return Ok(pdq::DEFAULT_QUALITY);
+    };
+    if !value.is_finite() || value.fract() != 0.0 || !(1.0..=100.0).contains(&value) {
+        return Err(format!(
+            "optimize quality must be an integer between 1 and 100, got {value}"
+        ));
+    }
+    Ok(value as u8)
+}
+
 #[wasm_bindgen(js_name = optimize, unchecked_return_type = "OptimizeOutput")]
 pub fn optimize(
     input: &[u8],
-    dpi: Option<u32>,
-    quality: Option<u8>,
+    dpi: Option<f64>,
+    quality: Option<f64>,
     password: Option<String>,
 ) -> Result<js_sys::Object, JsValue> {
     let options = pdq::OptimizeOptions {
-        dpi: dpi.unwrap_or(pdq::DEFAULT_DPI),
-        quality: quality.unwrap_or(pdq::DEFAULT_QUALITY),
+        dpi: parse_optimize_dpi(dpi).map_err(|msg| JsValue::from_str(&msg))?,
+        quality: parse_optimize_quality(quality).map_err(|msg| JsValue::from_str(&msg))?,
         password,
     };
     let output = pdq::optimize_from_bytes(input, &options).map_err(map_error)?;
@@ -393,5 +423,26 @@ mod tests {
         assert_eq!(page_count(bytes, None, None).unwrap(), 11);
         assert_eq!(page_count(bytes, Some(false), None).unwrap(), 11);
         assert_eq!(page_count(bytes, Some(true), None).unwrap(), 11);
+    }
+
+    #[test]
+    fn parse_optimize_options_reject_out_of_range_and_non_integer_values() {
+        assert_eq!(parse_optimize_dpi(None).unwrap(), pdq::DEFAULT_DPI);
+        assert_eq!(parse_optimize_dpi(Some(150.0)).unwrap(), 150);
+        assert!(parse_optimize_dpi(Some(10.0)).is_err());
+        assert!(parse_optimize_dpi(Some(-1.0)).is_err());
+        assert!(parse_optimize_dpi(Some(150.5)).is_err());
+        assert!(parse_optimize_dpi(Some(f64::NAN)).is_err());
+        assert!(parse_optimize_dpi(Some(5000.0)).is_err());
+
+        assert_eq!(parse_optimize_quality(None).unwrap(), pdq::DEFAULT_QUALITY);
+        assert_eq!(parse_optimize_quality(Some(85.0)).unwrap(), 85);
+        assert!(parse_optimize_quality(Some(0.0)).is_err());
+        assert!(parse_optimize_quality(Some(101.0)).is_err());
+        assert!(parse_optimize_quality(Some(256.0)).is_err());
+        assert!(parse_optimize_quality(Some(300.0)).is_err());
+        assert!(parse_optimize_quality(Some(-1.0)).is_err());
+        assert!(parse_optimize_quality(Some(80.5)).is_err());
+        assert!(parse_optimize_quality(Some(f64::INFINITY)).is_err());
     }
 }
