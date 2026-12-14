@@ -24,6 +24,24 @@ export interface MergeInput {
   pdf: Uint8Array;
   ranges?: string[];
 }
+
+export interface OptimizeReport {
+  inputBytes: number;
+  outputBytes: number;
+  savedBytes: number;
+  savedPercent: number;
+  imagesTotal: number;
+  imagesOptimized: number;
+  imagesSkipped: number;
+  smasksResized: number;
+  keptOriginal: boolean;
+  skippedReasons: Record<string, number>;
+}
+
+export interface OptimizeOutput {
+  pdf: Uint8Array;
+  report: OptimizeReport;
+}
 "#;
 
 fn map_error(err: pdq::PdfOpsError) -> JsValue {
@@ -83,6 +101,70 @@ fn pdf_bytes_output_to_object(output: pdq::PdfBytesOutput) -> Result<js_sys::Obj
     let object = js_sys::Object::new();
     set_prop(&object, "index", &JsValue::from_f64(output.index as f64))?;
     set_prop(&object, "pdf", &uint8_array(&output.pdf))?;
+    Ok(object)
+}
+
+fn optimize_report_to_object(report: &pdq::OptimizeReport) -> Result<js_sys::Object, JsValue> {
+    let skipped_reasons = js_sys::Object::new();
+    for (reason, &count) in &report.skipped_reasons {
+        set_prop(&skipped_reasons, reason, &JsValue::from_f64(count as f64))?;
+    }
+
+    let object = js_sys::Object::new();
+    set_prop(
+        &object,
+        "inputBytes",
+        &JsValue::from_f64(report.input_bytes as f64),
+    )?;
+    set_prop(
+        &object,
+        "outputBytes",
+        &JsValue::from_f64(report.output_bytes as f64),
+    )?;
+    set_prop(
+        &object,
+        "savedBytes",
+        &JsValue::from_f64(report.saved_bytes() as f64),
+    )?;
+    set_prop(
+        &object,
+        "savedPercent",
+        &JsValue::from_f64(report.saved_percent()),
+    )?;
+    set_prop(
+        &object,
+        "imagesTotal",
+        &JsValue::from_f64(report.images_total as f64),
+    )?;
+    set_prop(
+        &object,
+        "imagesOptimized",
+        &JsValue::from_f64(report.images_optimized as f64),
+    )?;
+    set_prop(
+        &object,
+        "imagesSkipped",
+        &JsValue::from_f64(report.images_skipped as f64),
+    )?;
+    set_prop(
+        &object,
+        "smasksResized",
+        &JsValue::from_f64(report.smasks_resized as f64),
+    )?;
+    set_prop(
+        &object,
+        "keptOriginal",
+        &JsValue::from_bool(report.kept_original),
+    )?;
+    set_prop(&object, "skippedReasons", &skipped_reasons)?;
+    Ok(object)
+}
+
+fn optimize_output_to_object(output: pdq::OptimizeBytesOutput) -> Result<js_sys::Object, JsValue> {
+    let object = js_sys::Object::new();
+    set_prop(&object, "pdf", &uint8_array(&output.pdf))?;
+    let report = optimize_report_to_object(&output.report)?;
+    set_prop(&object, "report", &report)?;
     Ok(object)
 }
 
@@ -249,6 +331,22 @@ pub fn merge(
     let options = pdq::MergeBytesOptions { password };
     let merged = pdq::merge_from_bytes_with_options(&merge_inputs, options).map_err(map_error)?;
     Ok(uint8_array(&merged))
+}
+
+#[wasm_bindgen(js_name = optimize, unchecked_return_type = "OptimizeOutput")]
+pub fn optimize(
+    input: &[u8],
+    dpi: Option<u32>,
+    quality: Option<u8>,
+    password: Option<String>,
+) -> Result<js_sys::Object, JsValue> {
+    let options = pdq::OptimizeOptions {
+        dpi: dpi.unwrap_or(pdq::DEFAULT_DPI),
+        quality: quality.unwrap_or(pdq::DEFAULT_QUALITY),
+        password,
+    };
+    let output = pdq::optimize_from_bytes(input, &options).map_err(map_error)?;
+    optimize_output_to_object(output)
 }
 
 #[cfg(test)]

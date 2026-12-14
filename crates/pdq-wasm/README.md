@@ -19,6 +19,7 @@ import init, {
   extractTextJson,
   fingerprintPagesJson,
   merge,
+  optimize,
   pageCount,
   pageDimensions,
   readOutlineJson,
@@ -40,6 +41,7 @@ const rendered = renderPages(pdfBytes, "1", 150); // [{ page, width, height, png
 const parts = split(pdfBytes, ["1-2", "3-z"]); // [{ index, pdf }]
 const chunks = splitPages(pdfBytes, 5); // [{ index, pdf }]
 const combined = merge([{ pdf: parts[0].pdf }, { pdf: parts[1].pdf, ranges: ["1"] }]);
+const optimized = optimize(pdfBytes, 200, 85); // { pdf, report }
 ```
 
 ## Exported API
@@ -54,6 +56,7 @@ const combined = merge([{ pdf: parts[0].pdf }, { pdf: parts[1].pdf, ranges: ["1"
 - `split(input: Uint8Array, ranges: string[], password?: string): PdfBytesOutput[]`
 - `splitPages(input: Uint8Array, pagesPerFile: number, password?: string): PdfBytesOutput[]`
 - `merge(inputs: MergeInput[], password?: string): Uint8Array`
+- `optimize(input: Uint8Array, dpi?: number, quality?: number, password?: string): OptimizeOutput`
 
 ## Browser verification
 

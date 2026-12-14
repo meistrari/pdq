@@ -661,7 +661,7 @@ not a general PDF rewriting toolkit:
 
 The `pdq` library compiles to `wasm32-unknown-unknown` and exposes in-memory
 byte-slice APIs (`*_from_bytes`) for page count, dimensions, outline,
-fingerprints, text extraction, PNG rendering, split, and merge.
+fingerprints, text extraction, PNG rendering, split, merge, and optimize.
 
 Browser bindings live in [`crates/pdq-wasm`](crates/pdq-wasm/README.md) and
 build with `wasm-pack build --target web --release`.

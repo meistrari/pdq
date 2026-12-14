@@ -94,6 +94,63 @@ const MIME_TYPES = {
   ".pdf": "application/pdf",
 };
 
+function buildOversizedImagePdf() {
+  const width = 400;
+  const height = 300;
+  const pixels = Buffer.alloc(width * height * 3);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = (y * width + x) * 3;
+      pixels[idx] = Math.floor((x * 255) / width);
+      pixels[idx + 1] = Math.floor((y * 255) / height);
+      pixels[idx + 2] = ((x ^ y) * 7) & 0xff;
+    }
+  }
+
+  const content = Buffer.from("q 72 0 0 54 36 700 cm /Im0 Do Q", "ascii");
+  const objects = [
+    Buffer.from("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n", "ascii"),
+    Buffer.from("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n", "ascii"),
+    Buffer.from(
+      "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+      "ascii",
+    ),
+    Buffer.concat([
+      Buffer.from(
+        `4 0 obj\n<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ${pixels.length} >>\nstream\n`,
+        "ascii",
+      ),
+      pixels,
+      Buffer.from("\nendstream\nendobj\n", "ascii"),
+    ]),
+    Buffer.concat([
+      Buffer.from(`5 0 obj\n<< /Length ${content.length} >>\nstream\n`, "ascii"),
+      content,
+      Buffer.from("\nendstream\nendobj\n", "ascii"),
+    ]),
+  ];
+
+  const chunks = [Buffer.from("%PDF-1.5\n", "ascii")];
+  const offsets = [0];
+  let offset = chunks[0].length;
+  for (const obj of objects) {
+    offsets.push(offset);
+    chunks.push(obj);
+    offset += obj.length;
+  }
+
+  const xrefOffset = offset;
+  let xref = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i < offsets.length; i++) {
+    xref += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+  }
+  xref += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  chunks.push(Buffer.from(xref, "ascii"));
+  return Buffer.concat(chunks);
+}
+
+const oversizedImagePdf = buildOversizedImagePdf();
+
 const HARNESS_HTML = `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>pdq-wasm browser test</title></head>
@@ -110,6 +167,7 @@ import init, {
   split,
   splitPages,
   merge,
+  optimize,
 } from "/pkg/pdq_wasm.js";
 
 function assert(condition, message) {
@@ -229,6 +287,47 @@ async function run() {
     assert(pageCount(mergedRanged, true) === 2, "merged ranged PDF must have 2 pages");
   });
 
+  await check("optimize (shrink image PDF, no-op guard, invalid options)", async () => {
+    const res = await fetch("/generated/oversized-image.pdf");
+    assert(res.ok, "failed to fetch generated oversized-image.pdf");
+    const oversized = new Uint8Array(await res.arrayBuffer());
+
+    const opt = optimize(oversized, 150, 80);
+    assert(opt.pdf instanceof Uint8Array, "optimize().pdf must be a Uint8Array");
+    assert(opt.report.keptOriginal === false, "oversized image PDF should be optimized");
+    assert(opt.report.imagesTotal === 1, "expected 1 total image");
+    assert(opt.report.imagesOptimized === 1, "expected 1 optimized image");
+    assert(opt.report.imagesSkipped === 0, "expected 0 skipped images");
+    assert(opt.report.smasksResized === 0, "expected 0 resized smasks");
+    assert(opt.report.inputBytes === oversized.length, "inputBytes must match input length");
+    assert(opt.report.outputBytes === opt.pdf.length, "outputBytes must match output length");
+    assert(opt.pdf.length < oversized.length, "optimized PDF must be smaller than input");
+    assert(
+      opt.report.savedBytes === oversized.length - opt.pdf.length,
+      "savedBytes must equal inputBytes - outputBytes",
+    );
+    assert(opt.report.savedPercent > 0, "savedPercent must be positive");
+    assert(pageCount(opt.pdf, true) === 1, "optimized PDF must remain a valid 1-page PDF");
+
+    const renderedOpt = renderPages(opt.pdf, "1", 72);
+    assert(renderedOpt.length === 1, "optimized PDF must render cleanly");
+    const bitmap = await createImageBitmap(new Blob([renderedOpt[0].png], { type: "image/png" }));
+    assert(bitmap.width > 0 && bitmap.height > 0, "rendered optimized PDF bitmap must be valid");
+    bitmap.close();
+
+    const noop = optimize(textSimple);
+    assert(noop.report.keptOriginal === true, "text-only PDF should keep original");
+    assert(noop.pdf.length === textSimple.length, "no-op optimize must preserve original length");
+
+    let threw = false;
+    try {
+      optimize(textSimple, 10);
+    } catch {
+      threw = true;
+    }
+    assert(threw, "invalid dpi must throw");
+  });
+
   return { ok: true, version: version(), results };
 }
 
@@ -282,6 +381,12 @@ const server = http.createServer((req, res) => {
   if (url.pathname === "/") {
     res.writeHead(200, { "content-type": MIME_TYPES[".html"] });
     res.end(HARNESS_HTML);
+    return;
+  }
+
+  if (url.pathname === "/generated/oversized-image.pdf") {
+    res.writeHead(200, { "content-type": MIME_TYPES[".pdf"] });
+    res.end(oversizedImagePdf);
     return;
   }
 

@@ -4,13 +4,13 @@ use std::{fs, path::PathBuf};
 use pdq::{extract_text, extract_text_from_bytes, ExtractTextOptions};
 use pdq::{
     fingerprint_pages, fingerprint_pages_from_bytes, merge_from_bytes,
-    merge_from_bytes_with_options, page_count, page_count_fast, page_count_fast_from_bytes,
-    page_count_fast_from_bytes_with_password, page_count_from_bytes,
+    merge_from_bytes_with_options, optimize, optimize_from_bytes, page_count, page_count_fast,
+    page_count_fast_from_bytes, page_count_fast_from_bytes_with_password, page_count_from_bytes,
     page_count_from_bytes_with_password, page_dimensions, page_dimensions_from_bytes,
     page_dimensions_from_bytes_with_password, read_outline, read_outline_from_bytes,
     read_outline_from_bytes_with_password, split_from_bytes, split_from_bytes_with_password,
-    split_pages_from_bytes, FingerprintOptions, MergeBytesInput, MergeBytesOptions, PageRangeGroup,
-    SplitBytesOutput, SplitPagesOptions,
+    split_pages_from_bytes, FingerprintOptions, MergeBytesInput, MergeBytesOptions,
+    OptimizeOptions, PageRangeGroup, SplitBytesOutput, SplitPagesOptions,
 };
 #[cfg(feature = "render")]
 use pdq::{render_pages_from_bytes, RenderOptions};
@@ -234,4 +234,118 @@ fn byte_split_and_merge_handle_encrypted_pdfs() {
     )
     .unwrap();
     assert_eq!(page_count_from_bytes(&merged).unwrap(), expected_pages);
+}
+
+fn build_oversized_image_pdf_bytes() -> Vec<u8> {
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    let width: u32 = 400;
+    let height: u32 = 300;
+    let mut pixels = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let r = ((x * 255) / width) as u8;
+            let g = ((y * 255) / height) as u8;
+            let b = (((x ^ y) * 7) & 0xff) as u8;
+            pixels.extend_from_slice(&[r, g, b]);
+        }
+    }
+
+    let mut doc = Document::with_version("1.5");
+    let img_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => i64::from(width),
+            "Height" => i64::from(height),
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+        },
+        pixels,
+    ));
+
+    let pages_id = doc.new_object_id();
+    let content_id = doc.add_object(Stream::new(
+        dictionary! {},
+        b"q 72 0 0 54 36 700 cm /Im0 Do Q".to_vec(),
+    ));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Resources" => dictionary! {
+            "XObject" => dictionary! {
+                "Im0" => Object::Reference(img_id),
+            },
+        },
+        "Contents" => content_id,
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn byte_optimize_matches_path_api_and_guards_noop_and_options() {
+    let input_bytes = build_oversized_image_pdf_bytes();
+    let options = OptimizeOptions {
+        dpi: 150,
+        quality: 80,
+        password: None,
+    };
+
+    let mem_out = optimize_from_bytes(&input_bytes, &options).unwrap();
+    assert!(!mem_out.report.kept_original);
+    assert_eq!(mem_out.report.images_total, 1);
+    assert_eq!(mem_out.report.images_optimized, 1);
+    assert_eq!(mem_out.report.images_skipped, 0);
+    assert!(mem_out.pdf.len() < input_bytes.len());
+    assert_eq!(mem_out.report.output_bytes, mem_out.pdf.len() as u64);
+    assert_eq!(page_count_from_bytes(&mem_out.pdf).unwrap(), 1);
+
+    let dir = tempfile::tempdir().unwrap();
+    let in_path = dir.path().join("in.pdf");
+    let out_path = dir.path().join("out.pdf");
+    fs::write(&in_path, &input_bytes).unwrap();
+    let file_report = optimize(&in_path, &out_path, &options).unwrap();
+    assert_eq!(mem_out.report, file_report);
+    assert_eq!(mem_out.pdf, fs::read(&out_path).unwrap());
+
+    // No-op guard on text-only PDF keeps original bytes intact.
+    let text_pdf = fs::read(fixture("text-simple.pdf")).unwrap();
+    let noop = optimize_from_bytes(&text_pdf, &OptimizeOptions::default()).unwrap();
+    assert!(noop.report.kept_original);
+    assert_eq!(noop.pdf, text_pdf);
+
+    // Invalid options are rejected.
+    assert!(optimize_from_bytes(
+        &text_pdf,
+        &OptimizeOptions {
+            dpi: 10,
+            ..OptimizeOptions::default()
+        },
+    )
+    .is_err());
+    assert!(optimize_from_bytes(
+        &text_pdf,
+        &OptimizeOptions {
+            quality: 0,
+            ..OptimizeOptions::default()
+        },
+    )
+    .is_err());
 }

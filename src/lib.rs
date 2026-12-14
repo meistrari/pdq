@@ -42,8 +42,8 @@ pub use merge::{
     MergeBytesOptions, MergeInput, MergeOptions,
 };
 pub use optimize::{
-    optimize, optimize_report_to_json, OptimizeOptions, OptimizeReport, DEFAULT_DPI,
-    DEFAULT_QUALITY, MAX_DPI, MIN_DPI,
+    optimize, optimize_from_bytes, optimize_report_to_json, OptimizeBytesOutput, OptimizeOptions,
+    OptimizeReport, DEFAULT_DPI, DEFAULT_QUALITY, MAX_DPI, MIN_DPI,
 };
 pub use outline::{
     outline_to_json, read_outline, read_outline_from_bytes, read_outline_from_bytes_with_password,
