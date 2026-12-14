@@ -23,6 +23,7 @@ const A4: Rect = Rect {
 /// hayro's `SCALAR_NEARLY_ZERO`: boxes this thin fall back to A4 there, so
 /// they must fall back here too.
 const NEARLY_ZERO: f32 = 1.0 / (1 << 12) as f32;
+const MEMORY_INPUT_LABEL: &str = "<memory>";
 
 /// The rendered geometry of one page: the effective box size in PDF points
 /// with `/Rotate` already applied, plus the normalized rotation itself.
@@ -71,18 +72,42 @@ pub fn page_dimensions_with_password(
     input: &Path,
     password: Option<&str>,
 ) -> Result<Vec<PageDimensions>> {
-    let timing = std::env::var_os("PDQ_TIMING").is_some();
-    let start = std::time::Instant::now();
     let mmap = map_file(input)?;
+    page_dimensions_impl(&mmap, input, password)
+}
+
+/// Like [`page_dimensions`], but takes an in-memory PDF instead of a file path.
+pub fn page_dimensions_from_bytes(input: &[u8]) -> Result<Vec<PageDimensions>> {
+    page_dimensions_from_bytes_with_password(input, None)
+}
+
+/// Like [`page_dimensions_with_password`], but takes an in-memory PDF instead
+/// of a file path.
+pub fn page_dimensions_from_bytes_with_password(
+    input: &[u8],
+    password: Option<&str>,
+) -> Result<Vec<PageDimensions>> {
+    page_dimensions_impl(input, Path::new(MEMORY_INPUT_LABEL), password)
+}
+
+fn page_dimensions_impl(
+    input: &[u8],
+    label: &Path,
+    password: Option<&str>,
+) -> Result<Vec<PageDimensions>> {
+    // Instant::now() panics on wasm32-unknown-unknown, so only touch the
+    // clock when timing is explicitly requested on native targets.
+    let timing = !cfg!(target_arch = "wasm32") && std::env::var_os("PDQ_TIMING").is_some();
+    let start = timing.then(std::time::Instant::now);
     // Damaged inputs whose xref lies about offsets get one retry against a
     // reconstructed table; the closure re-runs (and re-logs) in that case.
-    with_repair_retry(&mmap, input, password, |source| {
-        if timing {
+    with_repair_retry(input, label, password, |source| {
+        if let Some(start) = start {
             eprintln!("phase parse: {:?}", start.elapsed());
         }
-        let walk_start = std::time::Instant::now();
+        let walk_start = timing.then(std::time::Instant::now);
         let dimensions = dimensions_impl(source)?;
-        if timing {
+        if let Some(walk_start) = walk_start {
             eprintln!("phase walk: {:?}", walk_start.elapsed());
         }
         Ok(dimensions)

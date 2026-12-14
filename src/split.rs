@@ -4,6 +4,7 @@ use std::{
 };
 
 use lopdf::{dictionary, Document, Object};
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 
 use crate::{
@@ -12,17 +13,30 @@ use crate::{
         CopyOptions, ObjectSource,
     },
     load::{load_document, map_file},
-    merge::merge_whole_inputs_streaming,
+    merge::{merge_whole_bytes_inputs_streaming, merge_whole_inputs_streaming, MergeBytesInput},
     range::{PageRangeError, PageRangeGroup},
     repair::with_repair_retry,
     split_template::{SinglePageTemplate, WriteGate},
     PdfOpsError, Result,
 };
 
+const MEMORY_INPUT_LABEL: &str = "<memory>";
+
 #[derive(Debug, Clone)]
 pub struct SplitOutput {
     pub range: PageRangeGroup,
     pub path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct SplitBytesOutput {
+    pub range: PageRangeGroup,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdfBytesOutput {
+    pub index: usize,
+    pub pdf: Vec<u8>,
 }
 
 pub fn split(input: &Path, outputs: &[SplitOutput]) -> Result<()> {
@@ -111,6 +125,125 @@ pub fn split_with_password(
     let resolved_outputs = resolve_split_outputs(outputs, &pages, false)?;
     reject_duplicate_output_paths(&resolved_outputs)?;
     run_split_outputs(&source, &resolved_outputs)
+}
+
+/// Like [`split`], but takes an in-memory PDF and returns each split range as
+/// owned PDF bytes instead of writing files to disk.
+pub fn split_from_bytes(input: &[u8], outputs: &[SplitBytesOutput]) -> Result<Vec<PdfBytesOutput>> {
+    split_from_bytes_with_password(input, outputs, None)
+}
+
+/// Like [`split_with_password`], but takes an in-memory PDF and returns each
+/// split range as owned PDF bytes instead of writing files to disk.
+pub fn split_from_bytes_with_password(
+    input: &[u8],
+    outputs: &[SplitBytesOutput],
+    password: Option<&str>,
+) -> Result<Vec<PdfBytesOutput>> {
+    let label = Path::new(MEMORY_INPUT_LABEL);
+    let walk_limit = outputs
+        .iter()
+        .map(|output| output.range.bounded_max_page())
+        .collect::<Option<Vec<_>>>()
+        .and_then(|maxes| maxes.into_iter().max());
+
+    if let Some(limit) = walk_limit {
+        return with_repair_retry(input, label, password, |source| {
+            let ordered_pages = source.page_ids_up_to(limit)?;
+            if ordered_pages.is_empty() {
+                return Err(PdfOpsError::Range(PageRangeError::NoPages));
+            }
+            let pages: BTreeMap<u32, lopdf::ObjectId> = (1u32..).zip(ordered_pages).collect();
+            let resolved_outputs = resolve_split_bytes_outputs(outputs, &pages, true)?;
+            run_split_bytes_outputs(source, &resolved_outputs)
+        });
+    }
+
+    if let [output] = outputs {
+        if output.range.is_full_document() {
+            let pdf = merge_whole_bytes_inputs_streaming(
+                &[MergeBytesInput::all(input.to_vec())],
+                password,
+            )?;
+            return Ok(vec![PdfBytesOutput { index: 0, pdf }]);
+        }
+    }
+
+    with_repair_retry(input, label, password, |source| {
+        let ordered_pages = source.page_ids()?;
+        if ordered_pages.is_empty() {
+            return Err(PdfOpsError::Range(PageRangeError::NoPages));
+        }
+        let pages: BTreeMap<u32, lopdf::ObjectId> = (1u32..).zip(ordered_pages).collect();
+        let resolved_outputs = resolve_split_bytes_outputs(outputs, &pages, false)?;
+        run_split_bytes_outputs(source, &resolved_outputs)
+    })
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedSplitBytesOutput {
+    index: usize,
+    page_ids: Vec<lopdf::ObjectId>,
+    prune_resources: bool,
+}
+
+fn resolve_split_bytes_outputs(
+    outputs: &[SplitBytesOutput],
+    pages: &BTreeMap<u32, lopdf::ObjectId>,
+    subsets_only: bool,
+) -> Result<Vec<ResolvedSplitBytesOutput>> {
+    outputs
+        .iter()
+        .enumerate()
+        .map(|(index, output)| {
+            let page_numbers = output.range.resolve(pages.len())?;
+            let page_ids = resolve_page_ids(pages, &page_numbers)?;
+            let prune_resources =
+                subsets_only || page_ids.iter().collect::<BTreeSet<_>>().len() < pages.len();
+            Ok(ResolvedSplitBytesOutput {
+                index,
+                page_ids,
+                prune_resources,
+            })
+        })
+        .collect()
+}
+
+fn run_split_bytes_outputs(
+    source: &(impl ObjectSource + Sync),
+    outputs: &[ResolvedSplitBytesOutput],
+) -> Result<Vec<PdfBytesOutput>> {
+    let run_one = |output: &ResolvedSplitBytesOutput| -> Result<PdfBytesOutput> {
+        let mut target = empty_document();
+        let options = CopyOptions {
+            prune_resources: output.prune_resources,
+            ..CopyOptions::default()
+        };
+        let mut context = CopyContext::new(options);
+        let copied_pages =
+            copy_pages_with_context(source, &mut target, &output.page_ids, &mut context)?;
+        let metadata = context.copy_document_metadata_objects(source, &mut target);
+        finish_pages(&mut target, &copied_pages)?;
+        attach_document_metadata(&mut target, &metadata)?;
+        let mut pdf = Vec::new();
+        target.save_to(&mut pdf)?;
+        Ok(PdfBytesOutput {
+            index: output.index,
+            pdf,
+        })
+    };
+
+    #[cfg(target_arch = "wasm32")]
+    let mut results = outputs.iter().map(run_one).collect::<Result<Vec<_>>>()?;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut results = match rayon::ThreadPoolBuilder::new().build() {
+        Ok(pool) => pool.install(|| outputs.par_iter().map(run_one).collect::<Result<Vec<_>>>())?,
+        Err(_) => outputs.iter().map(run_one).collect::<Result<Vec<_>>>()?,
+    };
+
+    results.sort_by_key(|output| output.index);
+    Ok(results)
 }
 
 /// Unbounded split through the lazy source: the fallback when the eager
@@ -271,6 +404,95 @@ pub fn split_pages_with_options(
     })
 }
 
+/// Like [`split_pages_with_options`], but takes an in-memory PDF instead of a
+/// file path and returns each chunk as owned bytes instead of writing to
+/// disk.
+pub fn split_pages_from_bytes(
+    input: &[u8],
+    options: &SplitPagesOptions,
+) -> Result<Vec<PdfBytesOutput>> {
+    if options.pages_per_file == 0 {
+        return Err(PdfOpsError::InvalidStructure(
+            "pages-per-file must be at least 1".into(),
+        ));
+    }
+
+    with_repair_retry(
+        input,
+        Path::new(MEMORY_INPUT_LABEL),
+        options.password.as_deref(),
+        |source| {
+            let pages = source.page_ids()?;
+            if pages.is_empty() {
+                return Err(PdfOpsError::Range(PageRangeError::NoPages));
+            }
+            let resolved_outputs: Vec<ResolvedSplitBytesOutput> = pages
+                .chunks(options.pages_per_file)
+                .enumerate()
+                .map(|(index, chunk)| ResolvedSplitBytesOutput {
+                    index,
+                    page_ids: chunk.to_vec(),
+                    prune_resources: true,
+                })
+                .collect();
+
+            if options.pages_per_file == 1 {
+                if let Some(template) = SinglePageTemplate::prepare(source, &pages) {
+                    return run_template_bytes_outputs(source, &template, &resolved_outputs);
+                }
+            }
+
+            run_split_bytes_outputs(source, &resolved_outputs)
+        },
+    )
+}
+
+fn run_template_bytes_outputs(
+    source: &(impl ObjectSource + Sync),
+    template: &SinglePageTemplate,
+    outputs: &[ResolvedSplitBytesOutput],
+) -> Result<Vec<PdfBytesOutput>> {
+    let run_one =
+        |buffer: &mut Vec<u8>, output: &ResolvedSplitBytesOutput| -> Result<PdfBytesOutput> {
+            let pdf = template
+                .page_bytes(source, output.page_ids[0], buffer)?
+                .to_vec();
+            Ok(PdfBytesOutput {
+                index: output.index,
+                pdf,
+            })
+        };
+
+    #[cfg(target_arch = "wasm32")]
+    let mut results = {
+        let mut buffer = Vec::new();
+        outputs
+            .iter()
+            .map(|output| run_one(&mut buffer, output))
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut results = match rayon::ThreadPoolBuilder::new().build() {
+        Ok(pool) => pool.install(|| {
+            outputs
+                .par_iter()
+                .map_init(Vec::new, |buffer, output| run_one(buffer, output))
+                .collect::<Result<Vec<_>>>()
+        })?,
+        Err(_) => {
+            let mut buffer = Vec::new();
+            outputs
+                .iter()
+                .map(|output| run_one(&mut buffer, output))
+                .collect::<Result<Vec<_>>>()?
+        }
+    };
+
+    results.sort_by_key(|output| output.index);
+    Ok(results)
+}
+
 /// Concurrent output-file writes allowed during a template split; see
 /// [`WriteGate`] for why this is small.
 const MAX_CONCURRENT_SPLIT_WRITES: usize = 4;
@@ -290,18 +512,28 @@ fn run_template_outputs(
         template.write_page(source, output.page_ids[0], &output.path, buffer, &gate)
     };
 
-    let pool = rayon::ThreadPoolBuilder::new().build();
-    match pool {
-        Ok(pool) => pool.install(|| {
-            outputs
-                .par_iter()
-                .try_for_each_init(Vec::new, |buffer, output| run_one(buffer, output))
-        })?,
-        Err(_) => {
-            let mut buffer = Vec::new();
-            outputs
-                .iter()
-                .try_for_each(|output| run_one(&mut buffer, output))?
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut buffer = Vec::new();
+        outputs
+            .iter()
+            .try_for_each(|output| run_one(&mut buffer, output))?;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let pool = rayon::ThreadPoolBuilder::new().build();
+        match pool {
+            Ok(pool) => pool.install(|| {
+                outputs
+                    .par_iter()
+                    .try_for_each_init(Vec::new, |buffer, output| run_one(buffer, output))
+            })?,
+            Err(_) => {
+                let mut buffer = Vec::new();
+                outputs
+                    .iter()
+                    .try_for_each(|output| run_one(&mut buffer, output))?
+            }
         }
     }
     Ok(())
@@ -334,10 +566,17 @@ fn run_split_outputs(
         Ok(())
     };
 
-    let pool = rayon::ThreadPoolBuilder::new().build();
-    match pool {
-        Ok(pool) => pool.install(|| outputs.par_iter().try_for_each(run_one))?,
-        Err(_) => outputs.iter().try_for_each(run_one)?,
+    #[cfg(target_arch = "wasm32")]
+    {
+        outputs.iter().try_for_each(run_one)?;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let pool = rayon::ThreadPoolBuilder::new().build();
+        match pool {
+            Ok(pool) => pool.install(|| outputs.par_iter().try_for_each(run_one))?,
+            Err(_) => outputs.iter().try_for_each(run_one)?,
+        }
     }
     Ok(())
 }

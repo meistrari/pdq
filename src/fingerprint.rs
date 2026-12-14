@@ -80,6 +80,7 @@ const MAX_CHAIN: usize = 256;
 const MAX_CONTENT_BYTES: usize = 128 * 1024 * 1024;
 /// Inflated bytes hashed per non-content stream (images, fonts, ICC).
 const MAX_INFLATED_BYTES: usize = 512 * 1024 * 1024;
+const MEMORY_INPUT_LABEL: &str = "<memory>";
 
 #[derive(Debug, Clone, Default)]
 pub struct FingerprintOptions {
@@ -122,6 +123,20 @@ pub fn fingerprint_pages(
     with_repair_retry(&mmap, input, options.password.as_deref(), |source| {
         fingerprint_impl(source, options)
     })
+}
+
+/// Like [`fingerprint_pages`], but takes an in-memory PDF instead of a file
+/// path.
+pub fn fingerprint_pages_from_bytes(
+    input: &[u8],
+    options: &FingerprintOptions,
+) -> Result<Vec<PageFingerprint>> {
+    with_repair_retry(
+        input,
+        Path::new(MEMORY_INPUT_LABEL),
+        options.password.as_deref(),
+        |source| fingerprint_impl(source, options),
+    )
 }
 
 /// Serialize fingerprints as the `pdq fingerprint` stdout JSON.

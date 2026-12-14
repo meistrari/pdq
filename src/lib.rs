@@ -25,30 +25,40 @@ mod xrefboot;
 
 pub use copy::{CopyContext, CopyOptions};
 pub use count::{
-    page_count, page_count_fast, page_count_fast_with_password, page_count_with_password,
+    page_count, page_count_fast, page_count_fast_from_bytes,
+    page_count_fast_from_bytes_with_password, page_count_fast_with_password, page_count_from_bytes,
+    page_count_from_bytes_with_password, page_count_with_password,
 };
-pub use dimensions::{page_dimensions, page_dimensions_with_password, PageDimensions};
+pub use dimensions::{
+    page_dimensions, page_dimensions_from_bytes, page_dimensions_from_bytes_with_password,
+    page_dimensions_with_password, PageDimensions,
+};
 pub use fingerprint::{
-    fingerprint_pages, fingerprints_to_json, FingerprintOptions, PageFingerprint,
-    FINGERPRINT_VERSION,
+    fingerprint_pages, fingerprint_pages_from_bytes, fingerprints_to_json, FingerprintOptions,
+    PageFingerprint, FINGERPRINT_VERSION,
 };
-pub use merge::{merge, merge_with_options, MergeInput, MergeOptions};
+pub use merge::{
+    merge, merge_from_bytes, merge_from_bytes_with_options, merge_with_options, MergeBytesInput,
+    MergeBytesOptions, MergeInput, MergeOptions,
+};
 pub use optimize::{
     optimize, optimize_report_to_json, OptimizeOptions, OptimizeReport, DEFAULT_DPI,
     DEFAULT_QUALITY, MAX_DPI, MIN_DPI,
 };
 pub use outline::{
-    outline_to_json, read_outline, read_outline_with_password, Outline, OutlineEntry,
+    outline_to_json, read_outline, read_outline_from_bytes, read_outline_from_bytes_with_password,
+    read_outline_with_password, Outline, OutlineEntry,
 };
 pub use range::{PageRangeError, PageRangeGroup};
 #[cfg(feature = "render")]
-pub use render::{render_pages, RenderOptions};
+pub use render::{render_pages, render_pages_from_bytes, RenderOptions, RenderedPage};
 pub use split::{
-    split, split_pages, split_pages_with_options, split_pages_with_password, split_with_password,
-    SplitOutput, SplitPagesOptions,
+    split, split_from_bytes, split_from_bytes_with_password, split_pages, split_pages_from_bytes,
+    split_pages_with_options, split_pages_with_password, split_with_password, PdfBytesOutput,
+    SplitBytesOutput, SplitOutput, SplitPagesOptions,
 };
 #[cfg(feature = "text")]
-pub use text::{extract_text, ExtractTextOptions, PageText, TextRun};
+pub use text::{extract_text, extract_text_from_bytes, ExtractTextOptions, PageText, TextRun};
 
 pub type Result<T> = std::result::Result<T, PdfOpsError>;
 

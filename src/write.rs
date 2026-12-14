@@ -17,8 +17,8 @@ use crate::{
 const INHERITABLE_PAGE_ATTRS: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
 const MAX_COPY_DEPTH: usize = 256;
 
-pub(crate) struct StreamingPdfWriter {
-    output: CountingWriter<BufWriter<File>>,
+pub(crate) struct StreamingPdfWriter<W: Write> {
+    output: CountingWriter<W>,
     offsets: BTreeMap<u32, u32>,
     max_id: u32,
     pages_id: ObjectId,
@@ -27,10 +27,9 @@ pub(crate) struct StreamingPdfWriter {
     document_metadata: CopiedDocumentMetadata,
 }
 
-impl StreamingPdfWriter {
-    pub(crate) fn create(path: &Path) -> Result<Self> {
-        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
-        let mut output = CountingWriter::new(BufWriter::new(file));
+impl<W: Write> StreamingPdfWriter<W> {
+    pub(crate) fn new(output: W) -> Result<Self> {
+        let mut output = CountingWriter::new(output);
         output.write_all(b"%PDF-1.7\n%\xC7\xEC\x8F\xA2\n")?;
 
         let mut writer = Self {
@@ -77,7 +76,7 @@ impl StreamingPdfWriter {
         Ok(())
     }
 
-    pub(crate) fn finish(mut self) -> Result<()> {
+    pub(crate) fn finish(mut self) -> Result<W> {
         let kids = self
             .pages
             .iter()
@@ -121,12 +120,19 @@ impl StreamingPdfWriter {
         write_dictionary(&mut self.output, &trailer)?;
         write!(self.output, "\nstartxref\n{xref_start}\n%%EOF")?;
         self.output.flush()?;
-        Ok(())
+        Ok(self.output.into_inner())
     }
 }
 
-pub(crate) struct StreamingCopyContext<'a> {
-    writer: &'a mut StreamingPdfWriter,
+impl StreamingPdfWriter<BufWriter<File>> {
+    pub(crate) fn create(path: &Path) -> Result<Self> {
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        StreamingPdfWriter::new(BufWriter::new(file))
+    }
+}
+
+pub(crate) struct StreamingCopyContext<'a, W: Write> {
+    writer: &'a mut StreamingPdfWriter<W>,
     object_map: BTreeMap<ObjectId, ObjectId>,
     inherited_attrs_cache: BTreeMap<ObjectId, Rc<InheritedPageAttrs>>,
     selected_pages: BTreeSet<ObjectId>,
@@ -134,8 +140,8 @@ pub(crate) struct StreamingCopyContext<'a> {
     sanitize_structure_refs: bool,
 }
 
-impl<'a> StreamingCopyContext<'a> {
-    pub(crate) fn new(writer: &'a mut StreamingPdfWriter, options: CopyOptions) -> Self {
+impl<'a, W: Write> StreamingCopyContext<'a, W> {
+    pub(crate) fn new(writer: &'a mut StreamingPdfWriter<W>, options: CopyOptions) -> Self {
         Self {
             writer,
             object_map: BTreeMap::new(),
@@ -713,6 +719,10 @@ impl<W: Write> CountingWriter<W> {
 
     fn bytes_written(&self) -> usize {
         self.bytes_written
+    }
+
+    fn into_inner(self) -> W {
+        self.inner
     }
 }
 

@@ -23,6 +23,7 @@ const MAX_DEPTH: usize = 256;
 /// A named destination whose value is another name is followed at most this
 /// many times; anything longer is a loop.
 const MAX_NAME_HOPS: usize = 8;
+const MEMORY_INPUT_LABEL: &str = "<memory>";
 
 /// One outline entry. Entries come flat, in document order, with `depth`
 /// recording the nesting, so consecutive entries turn straight into page
@@ -74,6 +75,20 @@ pub fn read_outline(input: &Path) -> Result<Outline> {
 pub fn read_outline_with_password(input: &Path, password: Option<&str>) -> Result<Outline> {
     let mmap = map_file(input)?;
     with_repair_retry(&mmap, input, password, outline_impl)
+}
+
+/// Like [`read_outline`], but takes an in-memory PDF instead of a file path.
+pub fn read_outline_from_bytes(input: &[u8]) -> Result<Outline> {
+    read_outline_from_bytes_with_password(input, None)
+}
+
+/// Like [`read_outline_with_password`], but takes an in-memory PDF instead of
+/// a file path.
+pub fn read_outline_from_bytes_with_password(
+    input: &[u8],
+    password: Option<&str>,
+) -> Result<Outline> {
+    with_repair_retry(input, Path::new(MEMORY_INPUT_LABEL), password, outline_impl)
 }
 
 /// Serialize as `{"pages":N,"outline":[{"title":..,"page":N|null,"depth":N,"degraded":bool},..]}`.

@@ -139,6 +139,21 @@ impl SinglePageTemplate {
         buffer: &mut Vec<u8>,
         gate: &WriteGate,
     ) -> Result<()> {
+        self.page_bytes(source, page_id, buffer)?;
+        let _permit = gate.acquire();
+        std::fs::write(path, &buffer)?;
+        Ok(())
+    }
+
+    /// Copy `page_id` onto the template and build a complete single-page PDF
+    /// into `buffer`, returning the finished bytes. `buffer` is caller-provided
+    /// scratch space so workers can reuse allocations across outputs.
+    pub(crate) fn page_bytes<'b>(
+        &self,
+        source: &impl ObjectSource,
+        page_id: ObjectId,
+        buffer: &'b mut Vec<u8>,
+    ) -> Result<&'b [u8]> {
         let mut scratch = empty_document();
         scratch.max_id = self.shared_count;
         let mut context = CopyContext::with_state(
@@ -196,9 +211,7 @@ impl SinglePageTemplate {
         write_dictionary(buffer, &trailer)?;
         write!(buffer, "\nstartxref\n{xref_start}\n%%EOF")?;
 
-        let _permit = gate.acquire();
-        std::fs::write(path, &buffer)?;
-        Ok(())
+        Ok(buffer.as_slice())
     }
 }
 
