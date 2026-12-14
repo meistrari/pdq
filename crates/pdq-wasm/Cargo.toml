@@ -1,0 +1,16 @@
+[package]
+name = "pdq-wasm"
+version = "0.5.2"
+edition = "2021"
+license = "Artistic-2.0"
+description = "WebAssembly bindings for pdq"
+repository = "https://github.com/meistrari/pdq"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+js-sys = "0.3"
+pdq = { path = "../..", default-features = false, features = ["render", "text"] }
+wasm-bindgen = "0.2"
