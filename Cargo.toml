@@ -26,6 +26,8 @@ clap = { version = "4.6.1", features = ["derive"] }
 dhat = { version = "0.3", optional = true }
 flate2 = "=1.1.5"
 hayro = { version = "0.7.1", features = ["embed-fonts"], optional = true }
+image = { version = "0.25.10", default-features = false }
+jpeg-encoder = "0.7.1"
 kurbo = { version = "0.13.1", optional = true }
 lopdf = "0.43.0"
 memchr = "2.7"
@@ -33,6 +35,8 @@ memmap2 = "0.9.9"
 rayon = "1.12.0"
 sha2 = "=0.11.0"
 thiserror = "2.0.17"
+zune-core = "0.5.1"
+zune-jpeg = "0.5.15"
 
 [dev-dependencies]
 assert_cmd = "2.1.1"

@@ -2,9 +2,10 @@ use std::{path::PathBuf, process::ExitCode};
 
 use clap::{Args, Parser, Subcommand};
 use pdq::{
-    merge_with_options, page_count_fast_with_password, page_count_with_password,
-    page_dimensions_with_password, split_pages_with_options, split_with_password, MergeInput,
-    MergeOptions, PageRangeGroup, SplitOutput, SplitPagesOptions,
+    merge_with_options, optimize, optimize_report_to_json, page_count_fast_with_password,
+    page_count_with_password, page_dimensions_with_password, split_pages_with_options,
+    split_with_password, MergeInput, MergeOptions, OptimizeOptions, PageRangeGroup, SplitOutput,
+    SplitPagesOptions, DEFAULT_DPI, DEFAULT_QUALITY, MAX_DPI, MIN_DPI,
 };
 
 #[derive(Debug, Parser)]
@@ -28,6 +29,8 @@ enum Command {
     Outline(OutlineArgs),
     /// Print a content fingerprint per page as JSON (equal only for pages that draw the same)
     Fingerprint(FingerprintArgs),
+    /// Reduce PDF size by downscaling oversized images and re-encoding heavy lossless images
+    Optimize(OptimizeArgs),
     #[cfg(feature = "render")]
     Render(RenderArgs),
     /// Extract positioned text runs as JSON (points at 72 dpi, top-left origin)
@@ -127,6 +130,38 @@ struct FingerprintArgs {
     password: Option<String>,
 }
 
+#[derive(Debug, Args)]
+struct OptimizeArgs {
+    input: PathBuf,
+
+    #[arg(short, long)]
+    output: PathBuf,
+
+    /// Target effective resolution in DPI for raster images
+    #[arg(
+        long,
+        default_value_t = DEFAULT_DPI,
+        value_parser = clap::value_parser!(u32).range(MIN_DPI as i64..=MAX_DPI as i64)
+    )]
+    dpi: u32,
+
+    /// JPEG quality (1-100)
+    #[arg(
+        long,
+        default_value_t = DEFAULT_QUALITY,
+        value_parser = clap::value_parser!(u8).range(1..=100)
+    )]
+    quality: u8,
+
+    /// Password for encrypted inputs
+    #[arg(long, value_name = "PASSWORD")]
+    password: Option<String>,
+
+    /// Print optimization summary as JSON
+    #[arg(long)]
+    json: bool,
+}
+
 #[cfg(feature = "render")]
 #[derive(Debug, Args)]
 struct RenderArgs {
@@ -224,6 +259,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             let pages = pdq::fingerprint_pages(&args.input, &options)?;
             println!("{}", pdq::fingerprints_to_json(&pages));
+        }
+        Command::Optimize(args) => {
+            let options = OptimizeOptions {
+                dpi: args.dpi,
+                quality: args.quality,
+                password: args.password,
+            };
+            let report = optimize(&args.input, &args.output, &options)?;
+            if args.json {
+                println!("{}", optimize_report_to_json(&report));
+            } else if report.kept_original {
+                println!(
+                    "unchanged: {} bytes (0.0%), kept original | images: 0 optimized, {} skipped ({} total)",
+                    report.input_bytes, report.images_skipped, report.images_total
+                );
+            } else {
+                println!(
+                    "optimized: {} -> {} bytes (-{:.1}%) | images: {} optimized, {} skipped ({} total)",
+                    report.input_bytes,
+                    report.output_bytes,
+                    report.saved_percent(),
+                    report.images_optimized,
+                    report.images_skipped,
+                    report.images_total
+                );
+            }
         }
         #[cfg(feature = "render")]
         Command::Render(args) => {
