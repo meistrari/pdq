@@ -612,18 +612,17 @@ impl CopyContext {
 
     /// Copy the trailer `/Info` dictionary and the catalog's XMP `/Metadata`
     /// stream into `target`, returning references for
-    /// [`attach_document_metadata`]. Best-effort: damaged metadata never fails
-    /// the page operation; copy errors leave the slot empty.
+    /// [`attach_document_metadata`]. See [`MetadataPolicy`] for retry behavior.
     pub(crate) fn copy_document_metadata_objects(
         &mut self,
         source: &impl ObjectSource,
         target: &mut Document,
-    ) -> CopiedDocumentMetadata {
+        policy: MetadataPolicy,
+    ) -> Result<CopiedDocumentMetadata> {
         let mut metadata = CopiedDocumentMetadata::default();
         if let Some(info) = source.trailer_value(b"Info") {
-            metadata.info = self
-                .copy_sanitized_value(source, target, &info, 0)
-                .ok()
+            metadata.info = policy
+                .optional(self.copy_sanitized_value(source, target, &info, 0))?
                 .and_then(|copied| match copied {
                     reference @ Object::Reference(_) => Some(reference),
                     // The spec requires the trailer /Info to be indirect.
@@ -639,13 +638,12 @@ impl CopyContext {
                 .ok()
                 .and_then(|root| root.as_dict().ok()?.get(b"Metadata").ok().cloned());
             if let Some(value) = xmp {
-                metadata.xmp = self
-                    .copy_sanitized_value(source, target, &value, 0)
-                    .ok()
+                metadata.xmp = policy
+                    .optional(self.copy_sanitized_value(source, target, &value, 0))?
                     .filter(|copied| matches!(copied, Object::Reference(_)));
             }
         }
-        metadata
+        Ok(metadata)
     }
 
     fn resolve_dictionary<'a>(
@@ -876,6 +874,25 @@ pub(crate) fn references_document_structure(
         || dict.has_type(b"Pages")
         || dict.has_type(b"Catalog")
         || dict.has_type(b"StructTreeRoot")
+}
+
+/// Keep optional metadata best-effort, but let byte writers restart on
+/// proven xref damage before committing a partially copied object graph.
+#[derive(Clone, Copy)]
+pub(crate) enum MetadataPolicy {
+    BestEffort,
+    RetryOffsets,
+}
+
+impl MetadataPolicy {
+    pub(crate) fn optional(self, result: Result<Object>) -> Result<Option<Object>> {
+        match (self, result) {
+            (Self::RetryOffsets, Err(err)) if crate::repair::is_byte_offset_damage(&err) => {
+                Err(err)
+            }
+            (_, other) => Ok(other.ok()),
+        }
+    }
 }
 
 /// References to copied `/Info` and XMP `/Metadata` objects, ready to be

@@ -154,6 +154,7 @@ fn byte_split_split_pages_and_merge_round_trip() {
     )
     .unwrap();
     assert_eq!(outputs.len(), 2);
+    assert_eq!([outputs[0].index, outputs[1].index], [0, 1]);
     assert_eq!(page_count_from_bytes(&outputs[0].pdf).unwrap(), 3);
     assert_eq!(page_count_from_bytes(&outputs[1].pdf).unwrap(), 2);
 

@@ -10,12 +10,33 @@ use std::{
 use lopdf::{dictionary, Dictionary, Object, ObjectId, StringFormat};
 
 use crate::{
-    copy::{references_document_structure, CopiedDocumentMetadata, CopyOptions, ObjectSource},
+    copy::{
+        references_document_structure, CopiedDocumentMetadata, CopyOptions, MetadataPolicy,
+        ObjectSource,
+    },
     PdfOpsError, Result,
 };
 
 const INHERITABLE_PAGE_ATTRS: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
 const MAX_COPY_DEPTH: usize = 256;
+
+// lopdf narrows object offsets to u32 during serialization. Never return a
+// PDF that may contain wrapped offsets. This checks the finished PDF size,
+// not peak memory or the combined size of multiple outputs.
+pub(crate) fn check_pdf_byte_length(len: usize) -> Result<()> {
+    u32::try_from(len).map_err(|_| {
+        PdfOpsError::InvalidStructure("in-memory PDF output must be smaller than 4 GiB".into())
+    })?;
+    Ok(())
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn byte_output_size_respects_xref_limit() {
+    let max = u32::MAX as usize;
+    assert!(check_pdf_byte_length(max).is_ok());
+    assert!(check_pdf_byte_length(max + 1).is_err());
+}
 
 pub(crate) struct StreamingPdfWriter<W: Write> {
     output: CountingWriter<W>,
@@ -158,12 +179,12 @@ impl<'a, W: Write> StreamingCopyContext<'a, W> {
     pub(crate) fn copy_document_metadata_objects(
         &mut self,
         source: &impl ObjectSource,
-    ) -> CopiedDocumentMetadata {
+        policy: MetadataPolicy,
+    ) -> Result<CopiedDocumentMetadata> {
         let mut metadata = CopiedDocumentMetadata::default();
         if let Some(info) = source.trailer_value(b"Info") {
-            metadata.info = self
-                .copy_sanitized_value(source, &info, 0)
-                .ok()
+            metadata.info = policy
+                .optional(self.copy_sanitized_value(source, &info, 0))?
                 .and_then(|copied| match copied {
                     reference @ Object::Reference(_) => Some(reference),
                     Object::Dictionary(dictionary) => {
@@ -182,13 +203,12 @@ impl<'a, W: Write> StreamingCopyContext<'a, W> {
                 .ok()
                 .and_then(|root| root.as_dict().ok()?.get(b"Metadata").ok().cloned());
             if let Some(value) = xmp {
-                metadata.xmp = self
-                    .copy_sanitized_value(source, &value, 0)
-                    .ok()
+                metadata.xmp = policy
+                    .optional(self.copy_sanitized_value(source, &value, 0))?
                     .filter(|copied| matches!(copied, Object::Reference(_)));
             }
         }
-        metadata
+        Ok(metadata)
     }
 
     /// See `CopyContext::copy_sanitized_value`.

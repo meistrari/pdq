@@ -57,6 +57,32 @@ pub(crate) fn is_offset_damage(err: &PdfOpsError) -> bool {
     )
 }
 
+/// The byte reader can also recover an offset pointing past the buffer.
+pub(crate) fn is_byte_offset_damage(err: &PdfOpsError) -> bool {
+    is_offset_damage(err) || matches!(err, PdfOpsError::Pdf(lopdf::Error::InvalidOffset(_)))
+}
+
+/// Pass ownership to the operation so a reusable document can keep the
+/// successfully indexed reader, including a repaired one.
+pub(crate) fn with_byte_repair_retry<'a, T>(
+    buffer: &'a [u8],
+    password: Option<&str>,
+    operation: impl Fn(PdfSource<'a>) -> Result<T>,
+) -> Result<T> {
+    let label = Path::new(crate::MEMORY_INPUT_LABEL);
+    let source = PdfSource::open(buffer, label, password)?;
+    source.validate_byte_input(buffer, label)?;
+    let repaired = source.repaired();
+    match operation(source) {
+        Err(err) if is_byte_offset_damage(&err) && !repaired => {
+            let source = PdfSource::open_repaired(buffer).ok_or(err)?;
+            source.validate_byte_input(buffer, label)?;
+            operation(source)
+        }
+        result => result,
+    }
+}
+
 /// Run `operation` over a lazily opened source, retrying exactly once with a
 /// force-reconstructed source when the first run fails with an error that
 /// proves the xref lies (see [`is_offset_damage`]). This is the wrapper for
@@ -73,13 +99,12 @@ pub(crate) fn with_repair_retry<'a, T>(
     operation: impl Fn(&PdfSource<'a>) -> Result<T>,
 ) -> Result<T> {
     let source = PdfSource::open(buffer, path, password)?;
+    source.report_repair(path);
     match operation(&source) {
         Err(err) if is_offset_damage(&err) && !source.repaired() => {
-            match PdfSource::open_repaired(buffer, path) {
-                Some(repaired) => operation(&repaired),
-                // Unrepairable: surface the original failure, not a new one.
-                None => Err(err),
-            }
+            let repaired = PdfSource::open_repaired(buffer).ok_or(err)?;
+            repaired.report_repair(path);
+            operation(&repaired)
         }
         result => result,
     }
@@ -314,22 +339,58 @@ fn parse_digits_backwards(buffer: &[u8], end: usize) -> Option<(usize, u64)> {
     Some((start, value))
 }
 
-/// Parse the dictionary of the object whose header starts at `offset`,
-/// returning it with the buffer position just past the closing `>>`.
-/// Non-dictionary objects return `None` cheaply (first byte check).
-fn parse_header_dict(buffer: &[u8], offset: u32) -> Option<(Dictionary, usize)> {
+// lopdf's eager encrypted loader skips unreadable objects and keys each
+// parsed object by the ID found at the offset. A misdirected entry can
+// therefore silently drop a page or its contents even with a valid password.
+pub(crate) fn encrypted_offsets_match(buffer: &[u8], document: &Document) -> bool {
+    // The eager reader measures offsets from the PDF header.
+    let buffer = &buffer[memmem::find(buffer, b"%PDF-").unwrap_or(0)..];
+    document.reference_table.entries.iter().all(|(&id, entry)| {
+        let XrefEntry::Normal { offset, generation } = entry else {
+            return true;
+        };
+        parse_object_header(buffer, *offset).is_some_and(|(actual, _)| actual == (id, *generation))
+    })
+}
+
+// With the entire trailer missing, /Encrypt is gone too. A surviving
+// Standard security handler dictionary still identifies encrypted data.
+pub(crate) fn has_encryption_dictionary(buffer: &[u8], document: &Document) -> bool {
+    document.reference_table.entries.values().any(|entry| {
+        let XrefEntry::Normal { offset, .. } = entry else {
+            return false;
+        };
+        parse_header_dict(buffer, *offset).is_some_and(|(dict, _)| {
+            dict.get(b"Filter").and_then(Object::as_name).ok() == Some(b"Standard")
+                && dict.has(b"O")
+                && dict.has(b"U")
+                && dict.has(b"P")
+                && dict.has(b"R")
+        })
+    })
+}
+
+fn parse_object_header(buffer: &[u8], offset: u32) -> Option<(ObjectId, Lexer<'_>)> {
     let mut lexer = Lexer {
         buffer,
         pos: offset as usize,
     };
     lexer.skip_whitespace();
-    lexer.parse_unsigned::<u32>()?;
+    let id = lexer.parse_unsigned::<u32>()?;
     lexer.skip_whitespace();
-    lexer.parse_unsigned::<u16>()?;
+    let generation = lexer.parse_unsigned::<u16>()?;
     lexer.skip_whitespace();
     if !lexer.try_keyword(b"obj") {
         return None;
     }
+    Some(((id, generation), lexer))
+}
+
+/// Parse the dictionary of the object whose header starts at `offset`,
+/// returning it with the buffer position just past the closing `>>`.
+/// Non-dictionary objects return `None` cheaply (first byte check).
+fn parse_header_dict(buffer: &[u8], offset: u32) -> Option<(Dictionary, usize)> {
+    let (_, mut lexer) = parse_object_header(buffer, offset)?;
     lexer.skip_whitespace();
     if lexer.peek() != Some(b'<') {
         return None;

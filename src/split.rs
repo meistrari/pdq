@@ -10,17 +10,17 @@ use rayon::prelude::*;
 use crate::{
     copy::{
         attach_document_metadata, copy_pages_with_context, resolve_page_ids, CopyContext,
-        CopyOptions, ObjectSource,
+        CopyOptions, MetadataPolicy, ObjectSource,
     },
+    lazy::PdfSource,
     load::{load_document, map_file},
     merge::{merge_whole_bytes_inputs_streaming, merge_whole_inputs_streaming},
     range::{PageRangeError, PageRangeGroup},
-    repair::with_repair_retry,
+    repair::{is_byte_offset_damage, with_byte_repair_retry, with_repair_retry},
     split_template::{SinglePageTemplate, WriteGate},
-    PdfOpsError, Result,
+    write::check_pdf_byte_length,
+    PdfOpsError, Result, MEMORY_INPUT_LABEL,
 };
-
-const MEMORY_INPUT_LABEL: &str = "<memory>";
 
 #[derive(Debug, Clone)]
 pub struct SplitOutput {
@@ -28,15 +28,122 @@ pub struct SplitOutput {
     pub path: PathBuf,
 }
 
+/// One requested PDF in a call to [`split_from_bytes`].
 #[derive(Debug, Clone)]
 pub struct SplitBytesOutput {
+    /// One-based pages in the desired order, including any repeats.
     pub range: PageRangeGroup,
 }
 
+/// An owned, unencrypted split result, independent of the input buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PdfBytesOutput {
+    /// Zero-based position in the requested outputs or consecutive chunks.
     pub index: usize,
+    /// A complete PDF, including a new cross-reference table.
     pub pdf: Vec<u8>,
+}
+
+/// A borrowed PDF for repeated page extraction.
+///
+/// Opening walks the entire page tree once and retains one object ID per
+/// page, the cross-reference table and reader caches. Encrypted inputs are
+/// decrypted in memory up front. Prefer [`split_from_bytes`] for a single
+/// bounded request, which can stop walking at the last requested page.
+///
+/// ```
+/// # fn main() -> pdq::Result<()> {
+/// use pdq::{PageRangeGroup, PdfBytesDocument};
+/// let bytes = include_bytes!("../tests/fixtures/11-pages.pdf");
+/// let mut doc = PdfBytesDocument::open(bytes)?;
+/// assert_eq!(doc.page_count(), 11);
+/// let front = doc.extract(&PageRangeGroup::parse("1-2")?)?;
+/// let back = doc.extract(&PageRangeGroup::parse("z,r2")?)?;
+/// assert_eq!(pdq::page_count_from_bytes(&front)?, 2);
+/// assert_eq!(pdq::page_count_from_bytes(&back)?, 2);
+/// # Ok(())
+/// # }
+/// ```
+pub struct PdfBytesDocument<'a> {
+    input: &'a [u8],
+    source: PdfSource<'a>,
+    pages: Vec<lopdf::ObjectId>,
+}
+
+impl<'a> PdfBytesDocument<'a> {
+    /// Open a PDF without copying its input buffer.
+    pub fn open(input: &'a [u8]) -> Result<Self> {
+        Self::open_with_password(input, None)
+    }
+
+    /// Try the empty password first, then `password`. The password is only
+    /// needed while opening the document.
+    pub fn open_with_password(input: &'a [u8], password: Option<&str>) -> Result<Self> {
+        with_byte_repair_retry(input, password, |source| {
+            let pages = source.page_ids()?;
+            Ok(Self {
+                input,
+                source,
+                pages,
+            })
+        })
+    }
+
+    /// Return the validated page count without another page-tree walk.
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Return a standalone, unencrypted PDF in range order, preserving repeats.
+    /// The document retains no output bytes. If a lazy fetch reveals a bad
+    /// offset, retry once and retain the repaired index for later calls.
+    pub fn extract(&mut self, range: &PageRangeGroup) -> Result<Vec<u8>> {
+        let extract = |doc: &Self| {
+            let output = ResolvedSplitBytesOutput::resolve(
+                0,
+                range,
+                &doc.pages,
+                range.bounded_max_page().is_some(),
+            )?;
+            output.to_pdf(&doc.source)
+        };
+        match extract(self) {
+            Ok(pdf) => Ok(pdf),
+            Err(err) => {
+                self.repair(err)?;
+                extract(self)
+            }
+        }
+    }
+
+    fn repair(&mut self, err: PdfOpsError) -> Result<()> {
+        if !is_byte_offset_damage(&err) || self.source.repaired() {
+            return Err(err);
+        }
+        let source = PdfSource::open_repaired(self.input).ok_or(err)?;
+        source.validate_byte_input(self.input, Path::new(MEMORY_INPUT_LABEL))?;
+        // Object IDs may change on reconstruction. Replace the index and
+        // source together only after the new page tree has been walked.
+        self.pages = source.page_ids()?;
+        self.source = source;
+        Ok(())
+    }
+}
+
+#[test]
+fn extraction_retains_the_rebuilt_page_index() {
+    let mut input = include_bytes!("../tests/fixtures/11-pages.pdf").to_vec();
+    // Only the content stream for page 2 points beyond the input.
+    let pos = input.windows(10).rposition(|w| w == b"0000002193").unwrap();
+    input[pos..pos + 10].copy_from_slice(b"0000099999");
+    let mut doc = PdfBytesDocument::open(&input).unwrap();
+    assert!(!doc.source.repaired());
+    let range = PageRangeGroup::parse("2").unwrap();
+    let first = doc.extract(&range).unwrap();
+    assert!(doc.source.repaired());
+    let index = doc.pages.as_ptr();
+    assert_eq!(doc.extract(&range).unwrap(), first);
+    assert_eq!(doc.pages.as_ptr(), index);
 }
 
 pub fn split(input: &Path, outputs: &[SplitOutput]) -> Result<()> {
@@ -127,8 +234,9 @@ pub fn split_with_password(
     run_split_outputs(&source, &resolved_outputs)
 }
 
-/// Like [`split`], but takes an in-memory PDF and returns each split range as
-/// owned PDF bytes instead of writing files to disk.
+/// Split a borrowed PDF in request order. All owned outputs are returned
+/// together in memory. Use [`PdfBytesDocument::extract`] to process one
+/// range at a time. Subsets use the same resource pruning as [`split`].
 pub fn split_from_bytes(input: &[u8], outputs: &[SplitBytesOutput]) -> Result<Vec<PdfBytesOutput>> {
     split_from_bytes_with_password(input, outputs, None)
 }
@@ -140,24 +248,11 @@ pub fn split_from_bytes_with_password(
     outputs: &[SplitBytesOutput],
     password: Option<&str>,
 ) -> Result<Vec<PdfBytesOutput>> {
-    let label = Path::new(MEMORY_INPUT_LABEL);
     let walk_limit = outputs
         .iter()
         .map(|output| output.range.bounded_max_page())
         .collect::<Option<Vec<_>>>()
         .and_then(|maxes| maxes.into_iter().max());
-
-    if let Some(limit) = walk_limit {
-        return with_repair_retry(input, label, password, |source| {
-            let ordered_pages = source.page_ids_up_to(limit)?;
-            if ordered_pages.is_empty() {
-                return Err(PdfOpsError::Range(PageRangeError::NoPages));
-            }
-            let pages: BTreeMap<u32, lopdf::ObjectId> = (1u32..).zip(ordered_pages).collect();
-            let resolved_outputs = resolve_split_bytes_outputs(outputs, &pages, true)?;
-            run_split_bytes_outputs(source, &resolved_outputs)
-        });
-    }
 
     if let [output] = outputs {
         if output.range.is_full_document() {
@@ -166,14 +261,27 @@ pub fn split_from_bytes_with_password(
         }
     }
 
-    with_repair_retry(input, label, password, |source| {
-        let ordered_pages = source.page_ids()?;
-        if ordered_pages.is_empty() {
+    with_byte_repair_retry(input, password, |source| {
+        let pages = match walk_limit {
+            Some(limit) => source.page_ids_up_to(limit)?,
+            None => source.page_ids()?,
+        };
+        if pages.is_empty() {
             return Err(PdfOpsError::Range(PageRangeError::NoPages));
         }
-        let pages: BTreeMap<u32, lopdf::ObjectId> = (1u32..).zip(ordered_pages).collect();
-        let resolved_outputs = resolve_split_bytes_outputs(outputs, &pages, false)?;
-        run_split_bytes_outputs(source, &resolved_outputs)
+        let resolved_outputs = outputs
+            .iter()
+            .enumerate()
+            .map(|(index, output)| {
+                ResolvedSplitBytesOutput::resolve(
+                    index,
+                    &output.range,
+                    &pages,
+                    walk_limit.is_some(),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        run_split_bytes_outputs(&source, &resolved_outputs)
     })
 }
 
@@ -184,26 +292,48 @@ struct ResolvedSplitBytesOutput {
     prune_resources: bool,
 }
 
-fn resolve_split_bytes_outputs(
-    outputs: &[SplitBytesOutput],
-    pages: &BTreeMap<u32, lopdf::ObjectId>,
-    subsets_only: bool,
-) -> Result<Vec<ResolvedSplitBytesOutput>> {
-    outputs
-        .iter()
-        .enumerate()
-        .map(|(index, output)| {
-            let page_numbers = output.range.resolve(pages.len())?;
-            let page_ids = resolve_page_ids(pages, &page_numbers)?;
-            let prune_resources =
-                subsets_only || page_ids.iter().collect::<BTreeSet<_>>().len() < pages.len();
-            Ok(ResolvedSplitBytesOutput {
-                index,
-                page_ids,
-                prune_resources,
-            })
+impl ResolvedSplitBytesOutput {
+    fn resolve(
+        index: usize,
+        range: &PageRangeGroup,
+        pages: &[lopdf::ObjectId],
+        subsets_only: bool,
+    ) -> Result<Self> {
+        let page_ids: Vec<_> = range
+            .resolve(pages.len())?
+            .into_iter()
+            .map(|n| pages[n - 1])
+            .collect();
+        let prune_resources =
+            subsets_only || page_ids.iter().collect::<BTreeSet<_>>().len() < pages.len();
+        Ok(Self {
+            index,
+            page_ids,
+            prune_resources,
         })
-        .collect()
+    }
+
+    fn to_pdf(&self, source: &impl ObjectSource) -> Result<Vec<u8>> {
+        let mut target = empty_document();
+        let options = CopyOptions {
+            prune_resources: self.prune_resources,
+            ..CopyOptions::default()
+        };
+        let mut context = CopyContext::new(options);
+        let copied_pages =
+            copy_pages_with_context(source, &mut target, &self.page_ids, &mut context)?;
+        let metadata = context.copy_document_metadata_objects(
+            source,
+            &mut target,
+            MetadataPolicy::RetryOffsets,
+        )?;
+        finish_pages(&mut target, &copied_pages)?;
+        attach_document_metadata(&mut target, &metadata)?;
+        let mut pdf = Vec::new();
+        target.save_to(&mut pdf)?;
+        check_pdf_byte_length(pdf.len())?;
+        Ok(pdf)
+    }
 }
 
 fn run_split_bytes_outputs(
@@ -211,22 +341,9 @@ fn run_split_bytes_outputs(
     outputs: &[ResolvedSplitBytesOutput],
 ) -> Result<Vec<PdfBytesOutput>> {
     let run_one = |output: &ResolvedSplitBytesOutput| -> Result<PdfBytesOutput> {
-        let mut target = empty_document();
-        let options = CopyOptions {
-            prune_resources: output.prune_resources,
-            ..CopyOptions::default()
-        };
-        let mut context = CopyContext::new(options);
-        let copied_pages =
-            copy_pages_with_context(source, &mut target, &output.page_ids, &mut context)?;
-        let metadata = context.copy_document_metadata_objects(source, &mut target);
-        finish_pages(&mut target, &copied_pages)?;
-        attach_document_metadata(&mut target, &metadata)?;
-        let mut pdf = Vec::new();
-        target.save_to(&mut pdf)?;
         Ok(PdfBytesOutput {
             index: output.index,
-            pdf,
+            pdf: output.to_pdf(source)?,
         })
     };
 
@@ -401,9 +518,10 @@ pub fn split_pages_with_options(
     })
 }
 
-/// Like [`split_pages_with_options`], but takes an in-memory PDF instead of a
-/// file path and returns each chunk as owned bytes instead of writing to
-/// disk.
+/// Split a borrowed PDF into consecutive chunks of at most
+/// [`SplitPagesOptions::pages_per_file`] pages (default one, zero is invalid).
+/// Each chunk enables resource pruning. All outputs are held in memory
+/// together and returned in page order.
 pub fn split_pages_from_bytes(
     input: &[u8],
     options: &SplitPagesOptions,
@@ -414,34 +532,29 @@ pub fn split_pages_from_bytes(
         ));
     }
 
-    with_repair_retry(
-        input,
-        Path::new(MEMORY_INPUT_LABEL),
-        options.password.as_deref(),
-        |source| {
-            let pages = source.page_ids()?;
-            if pages.is_empty() {
-                return Err(PdfOpsError::Range(PageRangeError::NoPages));
-            }
-            let resolved_outputs: Vec<ResolvedSplitBytesOutput> = pages
-                .chunks(options.pages_per_file)
-                .enumerate()
-                .map(|(index, chunk)| ResolvedSplitBytesOutput {
-                    index,
-                    page_ids: chunk.to_vec(),
-                    prune_resources: true,
-                })
-                .collect();
+    with_byte_repair_retry(input, options.password.as_deref(), |source| {
+        let pages = source.page_ids()?;
+        if pages.is_empty() {
+            return Err(PdfOpsError::Range(PageRangeError::NoPages));
+        }
+        let resolved_outputs: Vec<ResolvedSplitBytesOutput> = pages
+            .chunks(options.pages_per_file)
+            .enumerate()
+            .map(|(index, chunk)| ResolvedSplitBytesOutput {
+                index,
+                page_ids: chunk.to_vec(),
+                prune_resources: true,
+            })
+            .collect();
 
-            if options.pages_per_file == 1 {
-                if let Some(template) = SinglePageTemplate::prepare(source, &pages) {
-                    return run_template_bytes_outputs(source, &template, &resolved_outputs);
-                }
+        if options.pages_per_file == 1 {
+            if let Some(template) = SinglePageTemplate::prepare(&source, &pages) {
+                return run_template_bytes_outputs(&source, &template, &resolved_outputs);
             }
+        }
 
-            run_split_bytes_outputs(source, &resolved_outputs)
-        },
-    )
+        run_split_bytes_outputs(&source, &resolved_outputs)
+    })
 }
 
 fn run_template_bytes_outputs(
@@ -451,12 +564,16 @@ fn run_template_bytes_outputs(
 ) -> Result<Vec<PdfBytesOutput>> {
     let run_one =
         |buffer: &mut Vec<u8>, output: &ResolvedSplitBytesOutput| -> Result<PdfBytesOutput> {
-            let pdf = template
-                .page_bytes(source, output.page_ids[0], buffer)?
-                .to_vec();
+            let pdf = template.page_bytes(
+                source,
+                output.page_ids[0],
+                buffer,
+                MetadataPolicy::RetryOffsets,
+            )?;
+            check_pdf_byte_length(pdf.len())?;
             Ok(PdfBytesOutput {
                 index: output.index,
-                pdf,
+                pdf: pdf.to_vec(),
             })
         };
 
@@ -556,7 +673,11 @@ fn run_split_outputs(
         let mut context = CopyContext::new(options);
         let copied_pages =
             copy_pages_with_context(source, &mut target, &output.page_ids, &mut context)?;
-        let metadata = context.copy_document_metadata_objects(source, &mut target);
+        let metadata = context.copy_document_metadata_objects(
+            source,
+            &mut target,
+            MetadataPolicy::BestEffort,
+        )?;
         finish_pages(&mut target, &copied_pages)?;
         attach_document_metadata(&mut target, &metadata)?;
         target.save(&output.path)?;

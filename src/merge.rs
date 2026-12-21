@@ -9,14 +9,14 @@ use std::{
 use crate::{
     copy::{
         attach_document_metadata, copy_pages_with_context, CopiedDocumentMetadata, CopyContext,
-        CopyOptions,
+        CopyOptions, MetadataPolicy,
     },
     lazy::PdfSource,
     load::map_file,
     range::{PageRangeError, PageRangeGroup},
-    repair::{is_offset_damage, with_repair_retry},
+    repair::{is_byte_offset_damage, is_offset_damage, with_repair_retry},
     split::{empty_document, finish_pages},
-    write::{StreamingCopyContext, StreamingPdfWriter},
+    write::{check_pdf_byte_length, StreamingCopyContext, StreamingPdfWriter},
     PdfOpsError, Result,
 };
 
@@ -87,6 +87,7 @@ pub fn merge_with_options(
             let mmap = map_file(&input.path)?;
             let source =
                 open_merge_source(&mmap, &input.path, password, force_repair.contains(&index))?;
+            source.report_repair(&input.path);
             let mut context = CopyContext::new(CopyOptions {
                 prune_resources: !input.ranges.is_empty(),
                 ..CopyOptions::default()
@@ -99,8 +100,11 @@ pub fn merge_with_options(
             match copied {
                 Ok(pages) => {
                     if index == 0 {
-                        document_metadata =
-                            context.copy_document_metadata_objects(&source, &mut target);
+                        document_metadata = context.copy_document_metadata_objects(
+                            &source,
+                            &mut target,
+                            MetadataPolicy::BestEffort,
+                        )?;
                     }
                     merged_pages.extend(pages);
                 }
@@ -119,12 +123,17 @@ pub fn merge_with_options(
     }
 }
 
+/// One owned input for [`merge_from_bytes`]. Move an existing `Vec<u8>`
+/// into this struct to avoid copying it.
 #[derive(Debug, Clone)]
 pub struct MergeBytesInput {
+    /// PDF data borrowed by the merge for the duration of the call.
     pub bytes: Vec<u8>,
+    /// Ordered groups of pages, including repeats. Empty selects all pages.
     pub ranges: Vec<PageRangeGroup>,
 }
 
+/// Options shared by every input to [`merge_from_bytes_with_options`].
 #[derive(Debug, Clone, Default)]
 pub struct MergeBytesOptions {
     /// Password used to decrypt encrypted inputs. The empty user password is
@@ -134,6 +143,7 @@ pub struct MergeBytesOptions {
 }
 
 impl MergeBytesInput {
+    /// Select every page in the original order.
     pub fn all(bytes: Vec<u8>) -> Self {
         Self {
             bytes,
@@ -142,6 +152,11 @@ impl MergeBytesInput {
     }
 }
 
+/// Merge inputs in slice order into one owned, unencrypted PDF.
+///
+/// Whole inputs keep their resources. Explicit ranges enable pruning.
+/// The first input supplies document metadata. All inputs and the complete
+/// output coexist in memory, even when the writer streams whole documents.
 pub fn merge_from_bytes(inputs: &[MergeBytesInput]) -> Result<Vec<u8>> {
     merge_from_bytes_with_options(inputs, MergeBytesOptions::default())
 }
@@ -176,6 +191,7 @@ pub fn merge_from_bytes_with_options(
                 password,
                 force_repair.contains(&index),
             )?;
+            source.validate_byte_input(&input.bytes, &label)?;
             let mut context = CopyContext::new(CopyOptions {
                 prune_resources: !input.ranges.is_empty(),
                 ..CopyOptions::default()
@@ -183,17 +199,20 @@ pub fn merge_from_bytes_with_options(
             let copied = (|| {
                 let pages = source.page_ids()?;
                 let page_ids = resolve_merge_page_ids_for_ranges(&pages, &input.ranges)?;
-                copy_pages_with_context(&source, &mut target, &page_ids, &mut context)
+                let copied =
+                    copy_pages_with_context(&source, &mut target, &page_ids, &mut context)?;
+                if index == 0 {
+                    document_metadata = context.copy_document_metadata_objects(
+                        &source,
+                        &mut target,
+                        MetadataPolicy::RetryOffsets,
+                    )?;
+                }
+                Ok(copied)
             })();
             match copied {
-                Ok(pages) => {
-                    if index == 0 {
-                        document_metadata =
-                            context.copy_document_metadata_objects(&source, &mut target);
-                    }
-                    merged_pages.extend(pages);
-                }
-                Err(err) if is_offset_damage(&err) && !source.repaired() => {
+                Ok(pages) => merged_pages.extend(pages),
+                Err(err) if is_byte_offset_damage(&err) && !source.repaired() => {
                     force_repair.insert(index);
                     continue 'attempt;
                 }
@@ -205,6 +224,7 @@ pub fn merge_from_bytes_with_options(
         attach_document_metadata(&mut target, &document_metadata)?;
         let mut pdf = Vec::new();
         target.save_to(&mut pdf)?;
+        check_pdf_byte_length(pdf.len())?;
         return Ok(pdf);
     }
 }
@@ -222,12 +242,18 @@ pub(crate) fn merge_whole_bytes_inputs_streaming(
                 let label = memory_input_label(index);
                 let source =
                     open_merge_source(bytes, &label, password, force_repair.contains(&index))?;
+                source.validate_byte_input(bytes, &label)?;
                 let appended = (|| {
                     let page_ids = source.page_ids()?;
                     if page_ids.is_empty() {
                         return Err(PdfOpsError::Range(PageRangeError::NoPages));
                     }
-                    append_whole_source(&mut writer, &source, &page_ids, index == 0)
+                    append_whole_source(
+                        &mut writer,
+                        &source,
+                        &page_ids,
+                        (index == 0).then_some(MetadataPolicy::RetryOffsets),
+                    )
                 })();
                 if let Err(err) = appended {
                     if !source.repaired() {
@@ -239,8 +265,12 @@ pub(crate) fn merge_whole_bytes_inputs_streaming(
             Ok(())
         })();
         match result {
-            Ok(()) => return writer.finish(),
-            Err(err) if is_offset_damage(&err) => match failed_index {
+            Ok(()) => {
+                let pdf = writer.finish()?;
+                check_pdf_byte_length(pdf.len())?;
+                return Ok(pdf);
+            }
+            Err(err) if is_byte_offset_damage(&err) => match failed_index {
                 Some(index) if force_repair.insert(index) => continue,
                 _ => return Err(err),
             },
@@ -264,7 +294,7 @@ fn open_merge_source<'a>(
     force_repair: bool,
 ) -> Result<PdfSource<'a>> {
     if force_repair {
-        PdfSource::open_repaired(buffer, path).ok_or_else(|| {
+        PdfSource::open_repaired(buffer).ok_or_else(|| {
             PdfOpsError::InvalidStructure(format!(
                 "{}: damaged cross-reference data; automatic repair failed",
                 path.display()
@@ -291,12 +321,18 @@ pub(crate) fn merge_whole_inputs_streaming(
                 let mmap = map_file(&input.path)?;
                 let source =
                     open_merge_source(&mmap, &input.path, password, force_repair.contains(&index))?;
+                source.report_repair(&input.path);
                 let appended = (|| {
                     let page_ids = source.page_ids()?;
                     if page_ids.is_empty() {
                         return Err(PdfOpsError::Range(PageRangeError::NoPages));
                     }
-                    append_whole_source(writer, &source, &page_ids, index == 0)
+                    append_whole_source(
+                        writer,
+                        &source,
+                        &page_ids,
+                        (index == 0).then_some(MetadataPolicy::BestEffort),
+                    )
                 })();
                 if let Err(err) = appended {
                     if !source.repaired() {
@@ -346,7 +382,7 @@ fn append_whole_source<W: Write>(
     writer: &mut StreamingPdfWriter<W>,
     source: &PdfSource<'_>,
     page_ids: &[lopdf::ObjectId],
-    donates_metadata: bool,
+    metadata_policy: Option<MetadataPolicy>,
 ) -> Result<()> {
     let (copied_pages, metadata) = {
         let mut context = StreamingCopyContext::new(
@@ -358,7 +394,9 @@ fn append_whole_source<W: Write>(
         );
         let pages = context.copy_pages(source, page_ids)?;
         // Same convention as the ranged merge: only the first input donates.
-        let metadata = donates_metadata.then(|| context.copy_document_metadata_objects(source));
+        let metadata = metadata_policy
+            .map(|policy| context.copy_document_metadata_objects(source, policy))
+            .transpose()?;
         (pages, metadata)
     };
     writer.extend_pages(copied_pages);
@@ -409,7 +447,7 @@ fn copy_whole_input(input: &MergeInput, output: &Path, password: Option<&str>) -
         }
         if source.was_encrypted() || source.repaired() {
             return write_streaming_output(output, |writer| {
-                append_whole_source(writer, source, &page_ids, true)
+                append_whole_source(writer, source, &page_ids, Some(MetadataPolicy::BestEffort))
             });
         }
         fs::copy(&input.path, output)?;

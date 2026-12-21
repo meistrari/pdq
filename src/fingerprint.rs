@@ -25,7 +25,7 @@
 //! dates, annotation names and link destinations/actions. The same keys in
 //! glyph and resource maps always count. A widget's `/Parent` field is
 //! the exception in substance: the value and appearance defaults a viewer
-//! draws from it are hashed explicitly (see [`INHERITED_FIELD_KEYS`]).
+//! draws from it are hashed explicitly (see `INHERITED_FIELD_KEYS`).
 //!
 //! What is document-relative on purpose: an optional content group hashes
 //! with its position in the catalog's `/OCGs` list, since two groups with
@@ -34,7 +34,7 @@
 //! Volatile stamps: some court systems stamp every page of a download with
 //! the downloading user and timestamp. Such a line hashes as a fixed
 //! placeholder, but only where it is drawn as the stamp (see
-//! [`volatile_operands`]), so two downloads of the same page still match while
+//! `volatile_operands`), so two downloads of the same page still match while
 //! page text quoting the sentence is hashed as it is. Changing those rules,
 //! or anything else in the serialization, changes every fingerprint and must
 //! bump [`FINGERPRINT_VERSION`].

@@ -1,3 +1,6 @@
+mod common;
+
+use common::page_contents;
 use std::{
     fs,
     io::Write,
@@ -7,9 +10,12 @@ use std::{
 
 use lopdf::{dictionary, Dictionary, Document, Object, Stream};
 use pdq::{
-    merge, merge_with_options, page_count, page_count_fast, page_count_with_password, split,
-    split_pages, split_pages_with_options, split_pages_with_password, split_with_password,
-    MergeInput, MergeOptions, PageRangeGroup, PdfOpsError, SplitOutput, SplitPagesOptions,
+    merge, merge_from_bytes, merge_from_bytes_with_options, merge_with_options, page_count,
+    page_count_fast, page_count_from_bytes, page_count_with_password, split, split_from_bytes,
+    split_from_bytes_with_password, split_pages, split_pages_from_bytes, split_pages_with_options,
+    split_pages_with_password, split_with_password, MergeBytesInput, MergeBytesOptions, MergeInput,
+    MergeOptions, PageRangeError, PageRangeGroup, PdfBytesDocument, PdfOpsError, SplitBytesOutput,
+    SplitOutput, SplitPagesOptions,
 };
 use tempfile::tempdir;
 
@@ -186,6 +192,275 @@ fn assert_decrypted(path: &Path) {
         !document.is_encrypted() && !document.was_encrypted(),
         "{} should be written unencrypted",
         path.display()
+    );
+}
+
+#[test]
+fn byte_selection_matches_path_content_order_and_duplicates() {
+    let temp = tempdir().unwrap();
+    let qpdf = QpdfValidator::detect();
+    let input = fixture("11-pages-objstm.pdf");
+    let bytes = fs::read(&input).unwrap();
+    let original = page_contents(&bytes);
+    assert_eq!(
+        page_count_from_bytes(&bytes).unwrap(),
+        page_count(&input).unwrap()
+    );
+
+    // Exercise both the bounded walk and the document-relative walk.
+    for (selection, expected) in [("3-1,3", [3, 2, 1, 3]), ("z,r2,1,z", [11, 10, 1, 11])] {
+        let range = PageRangeGroup::parse(selection).unwrap();
+        let path = temp.path().join("split.pdf");
+        split(
+            &input,
+            &[SplitOutput {
+                range: range.clone(),
+                path: path.clone(),
+            }],
+        )
+        .unwrap();
+        let outputs = split_from_bytes(&bytes, &[SplitBytesOutput { range }]).unwrap();
+        assert_eq!(outputs.len(), 1);
+        let actual = page_contents(&outputs[0].pdf);
+        assert_eq!(actual, expected.map(|n| original[n - 1].clone()));
+        assert_eq!(actual, page_contents(&fs::read(path).unwrap()));
+        let out = temp.path().join("bytes.pdf");
+        fs::write(&out, &outputs[0].pdf).unwrap();
+        qpdf.validate(&out, expected.len());
+    }
+
+    let ranges = vec![
+        PageRangeGroup::parse("r2-z").unwrap(),
+        PageRangeGroup::parse("2,2").unwrap(),
+    ];
+    let path = temp.path().join("merge.pdf");
+    merge(
+        &[
+            MergeInput {
+                path: input.clone(),
+                ranges: ranges.clone(),
+            },
+            MergeInput::all(input),
+        ],
+        &path,
+    )
+    .unwrap();
+    let merged = merge_from_bytes(&[
+        MergeBytesInput {
+            bytes: bytes.clone(),
+            ranges,
+        },
+        MergeBytesInput::all(bytes),
+    ])
+    .unwrap();
+    let mut expected = vec![
+        original[9].clone(),
+        original[10].clone(),
+        original[1].clone(),
+        original[1].clone(),
+    ];
+    expected.extend(original);
+    assert_eq!(page_contents(&merged), expected);
+    assert_eq!(page_contents(&fs::read(path).unwrap()), expected);
+    let out = temp.path().join("merged-bytes.pdf");
+    fs::write(&out, merged).unwrap();
+    qpdf.validate(&out, expected.len());
+}
+
+#[test]
+fn byte_chunks_match_path_outputs_in_input_order() {
+    let temp = tempdir().unwrap();
+    let input = fixture("11-pages.pdf");
+    let bytes = fs::read(&input).unwrap();
+    let original = page_contents(&bytes);
+    for size in [1, 4, 20] {
+        let options = SplitPagesOptions {
+            pages_per_file: size,
+            password: None,
+        };
+        let pattern = temp.path().join(format!("size-{size}-%d.pdf"));
+        split_pages_with_options(&input, pattern.to_str().unwrap(), &options).unwrap();
+        let chunks = split_pages_from_bytes(&bytes, &options).unwrap();
+        assert_eq!(chunks.len(), original.len().div_ceil(size));
+        let width = chunks.len().to_string().len();
+        for (i, (output, expected)) in chunks.iter().zip(original.chunks(size)).enumerate() {
+            assert_eq!(output.index, i);
+            let path = temp
+                .path()
+                .join(format!("size-{size}-{:0width$}.pdf", i + 1));
+            assert_eq!(page_contents(&output.pdf), expected);
+            assert_eq!(page_contents(&fs::read(path).unwrap()), expected);
+        }
+    }
+}
+
+#[test]
+fn byte_password_errors_identify_the_source_and_outputs_are_decrypted() {
+    let bytes = fs::read(fixture("user-password.pdf")).unwrap();
+    let selection = [SplitBytesOutput {
+        range: PageRangeGroup::parse("2,1").unwrap(),
+    }];
+    let inputs = [
+        MergeBytesInput::all(fs::read(fixture("owner-only.pdf")).unwrap()),
+        MergeBytesInput::all(bytes.clone()),
+    ];
+    for password in [None, Some("wrong")] {
+        for err in [
+            pdq::page_count_from_bytes_with_password(&bytes, password).unwrap_err(),
+            split_from_bytes_with_password(&bytes, &selection, password).unwrap_err(),
+            split_pages_from_bytes(
+                &bytes,
+                &SplitPagesOptions {
+                    password: password.map(str::to_owned),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, PdfOpsError::Password(ref msg) if msg.contains("<memory:0>")),
+                "{err}"
+            );
+        }
+        let err = merge_from_bytes_with_options(
+            &inputs,
+            MergeBytesOptions {
+                password: password.map(str::to_owned),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PdfOpsError::Password(ref msg) if msg.contains("<memory:1>")),
+            "{err}"
+        );
+    }
+    let expected = page_contents(&fs::read(fixture("11-pages.pdf")).unwrap());
+    let split = split_from_bytes_with_password(&bytes, &selection, Some("user")).unwrap();
+    assert_eq!(
+        page_contents(&split[0].pdf),
+        [expected[1].clone(), expected[0].clone()]
+    );
+    let chunks = split_pages_from_bytes(
+        &bytes,
+        &SplitPagesOptions {
+            pages_per_file: 6,
+            password: Some("user".into()),
+        },
+    )
+    .unwrap();
+    assert_eq!(page_contents(&chunks[0].pdf), expected[..6]);
+    assert_eq!(page_contents(&chunks[1].pdf), expected[6..]);
+    let merged = merge_from_bytes_with_options(
+        &inputs,
+        MergeBytesOptions {
+            password: Some("user".into()),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        page_contents(&merged),
+        [expected.clone(), expected].concat()
+    );
+}
+
+#[test]
+fn open_byte_document_reuses_decrypted_input_across_range_errors() {
+    let bytes = fs::read(fixture("user-password.pdf")).unwrap();
+    assert!(matches!(
+        PdfBytesDocument::open(&bytes),
+        Err(PdfOpsError::Password(_))
+    ));
+    assert!(matches!(
+        PdfBytesDocument::open_with_password(&bytes, Some("wrong")),
+        Err(PdfOpsError::Password(_))
+    ));
+    let mut doc = PdfBytesDocument::open_with_password(&bytes, Some("user")).unwrap();
+    assert_eq!(doc.page_count(), 11);
+    let first = doc.extract(&PageRangeGroup::parse("1").unwrap()).unwrap();
+    let err = doc
+        .extract(&PageRangeGroup::parse("12").unwrap())
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        PdfOpsError::Range(PageRangeError::OutOfBounds {
+            page: 12,
+            page_count: 11
+        })
+    ));
+    let last = doc
+        .extract(&PageRangeGroup::parse("z,r2,z").unwrap())
+        .unwrap();
+    drop(doc);
+    drop(bytes);
+    let original = page_contents(&fs::read(fixture("11-pages.pdf")).unwrap());
+    assert_eq!(page_contents(&first), original[..1]);
+    assert_eq!(
+        page_contents(&last),
+        [10, 9, 10].map(|n| original[n].clone())
+    );
+}
+
+#[test]
+fn byte_operations_reject_invalid_requests() {
+    let bytes = fs::read(fixture("11-pages.pdf")).unwrap();
+    let requests = ["1", "r12"].map(|s| SplitBytesOutput {
+        range: PageRangeGroup::parse(s).unwrap(),
+    });
+    assert!(matches!(
+        split_from_bytes(&bytes, &requests),
+        Err(PdfOpsError::Range(PageRangeError::OutOfBounds { .. }))
+    ));
+    assert!(matches!(
+        merge_from_bytes(&[]),
+        Err(PdfOpsError::Range(PageRangeError::NoPages))
+    ));
+    assert!(matches!(
+        split_pages_from_bytes(
+            &bytes,
+            &SplitPagesOptions {
+                pages_per_file: 0,
+                password: None
+            }
+        ),
+        Err(PdfOpsError::InvalidStructure(_))
+    ));
+}
+
+#[test]
+fn byte_subsets_prune_unused_resources_and_whole_documents_keep_them() {
+    let temp = tempdir().unwrap();
+    let input = temp.path().join("shared.pdf");
+    write_shared_resources_fixture(&input, false);
+    let bytes = fs::read(input).unwrap();
+    let qpdf = QpdfValidator::detect();
+    let path = temp.path().join("result.pdf");
+    let range = PageRangeGroup::parse("1").unwrap();
+    let split = split_from_bytes(
+        &bytes,
+        &[SplitBytesOutput {
+            range: range.clone(),
+        }],
+    )
+    .unwrap();
+    let chunks = split_pages_from_bytes(&bytes, &SplitPagesOptions::default()).unwrap();
+    let merged = merge_from_bytes(&[MergeBytesInput {
+        bytes: bytes.clone(),
+        ranges: vec![range],
+    }])
+    .unwrap();
+    for subset in [&split[0].pdf, &chunks[0].pdf, &merged] {
+        fs::write(&path, subset).unwrap();
+        assert_page_resources(&path, &qpdf, &["X0"], &[]);
+    }
+    let whole = merge_from_bytes(&[MergeBytesInput::all(bytes)]).unwrap();
+    fs::write(&path, whole).unwrap();
+    assert_page_resources_in_document(
+        &path,
+        &qpdf,
+        3,
+        1,
+        &["X0", "X1", "X2", "X3", "X4", "X5", "X6"],
+        &["F1"],
     );
 }
 
