@@ -670,9 +670,11 @@ Whole-input merges and a single `1-z` split skip pruning.
 `MergeBytesOptions::password` with `merge_from_bytes_with_options` for all
 merge inputs, or `PdfBytesDocument::open_with_password` for repeated use.
 The empty user password is tried first. Outputs are always unencrypted.
-The same [xref recovery](#damaged-pdfs) applies in memory. A bad offset
-found during a read triggers one retry per affected input. Encrypted
-inputs cannot be reconstructed. Password errors and repair warnings use
+In-memory [xref recovery](#damaged-pdfs) retries once per affected input,
+including when a metadata offset points at the wrong object or an offset
+falls outside the buffer. The byte reader rejects mismatched object headers
+in encrypted PDFs and refuses reconstruction when it detects encryption.
+Password errors and repair warnings use
 `<memory:0>` for a single PDF and zero-based labels for merge inputs.
 
 **Memory.** Count and split borrow the input slice for the call.

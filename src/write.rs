@@ -10,7 +10,10 @@ use std::{
 use lopdf::{dictionary, Dictionary, Object, ObjectId, StringFormat};
 
 use crate::{
-    copy::{references_document_structure, CopiedDocumentMetadata, CopyOptions, ObjectSource},
+    copy::{
+        references_document_structure, CopiedDocumentMetadata, CopyOptions, MetadataPolicy,
+        ObjectSource,
+    },
     PdfOpsError, Result,
 };
 
@@ -176,12 +179,12 @@ impl<'a, W: Write> StreamingCopyContext<'a, W> {
     pub(crate) fn copy_document_metadata_objects(
         &mut self,
         source: &impl ObjectSource,
-    ) -> CopiedDocumentMetadata {
+        policy: MetadataPolicy,
+    ) -> Result<CopiedDocumentMetadata> {
         let mut metadata = CopiedDocumentMetadata::default();
         if let Some(info) = source.trailer_value(b"Info") {
-            metadata.info = self
-                .copy_sanitized_value(source, &info, 0)
-                .ok()
+            metadata.info = policy
+                .optional(self.copy_sanitized_value(source, &info, 0))?
                 .and_then(|copied| match copied {
                     reference @ Object::Reference(_) => Some(reference),
                     Object::Dictionary(dictionary) => {
@@ -200,13 +203,12 @@ impl<'a, W: Write> StreamingCopyContext<'a, W> {
                 .ok()
                 .and_then(|root| root.as_dict().ok()?.get(b"Metadata").ok().cloned());
             if let Some(value) = xmp {
-                metadata.xmp = self
-                    .copy_sanitized_value(source, &value, 0)
-                    .ok()
+                metadata.xmp = policy
+                    .optional(self.copy_sanitized_value(source, &value, 0))?
                     .filter(|copied| matches!(copied, Object::Reference(_)));
             }
         }
-        metadata
+        Ok(metadata)
     }
 
     /// See `CopyContext::copy_sanitized_value`.

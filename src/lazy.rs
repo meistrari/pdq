@@ -117,6 +117,25 @@ impl<'a> PdfSource<'a> {
         Some(Self::Lazy(lazy))
     }
 
+    /// Reject lossy decryption or reconstruction before exposing a byte
+    /// result. Healthy unencrypted inputs keep the lazy fast path.
+    pub(crate) fn validate_byte_input(&self, buffer: &[u8], label: &Path) -> Result<()> {
+        let damaged = match self {
+            Self::Eager(doc) => !crate::repair::encrypted_offsets_match(buffer, doc),
+            Self::Lazy(lazy) => {
+                lazy.repaired
+                    && crate::repair::has_encryption_dictionary(buffer, &lazy.reader.document)
+            }
+        };
+        if damaged {
+            return Err(PdfOpsError::InvalidStructure(format!(
+                "{}: damaged cross-reference data in encrypted PDF",
+                label.display()
+            )));
+        }
+        Ok(())
+    }
+
     /// True when the source was built from a reconstructed xref. Repaired
     /// sources must be rewritten — never byte-copied — so outputs get a
     /// valid cross-reference table instead of a copy of the damage.

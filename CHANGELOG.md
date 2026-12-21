@@ -12,3 +12,6 @@
   backend, including `wasm32-unknown-unknown`.
 - Fixed builds that use pdq as a Git or path dependency outside this
   workspace by resolving the bundled lopdf parser directly.
+- Byte readers retry damaged metadata and out-of-bounds object offsets.
+  They reject inconsistent encrypted cross-references that could otherwise
+  silently drop a page or its contents.

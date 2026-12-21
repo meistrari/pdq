@@ -28,7 +28,10 @@ use std::{
 use lopdf::{dictionary, Object, ObjectId};
 
 use crate::{
-    copy::{attach_document_metadata, CopyContext, CopyOptions, InheritedAttrsCache, ObjectSource},
+    copy::{
+        attach_document_metadata, CopyContext, CopyOptions, InheritedAttrsCache, MetadataPolicy,
+        ObjectSource,
+    },
     split::{empty_document, finish_pages},
     write::{write_dictionary, write_object},
     PdfOpsError, Result,
@@ -139,7 +142,7 @@ impl SinglePageTemplate {
         buffer: &mut Vec<u8>,
         gate: &WriteGate,
     ) -> Result<()> {
-        self.page_bytes(source, page_id, buffer)?;
+        self.page_bytes(source, page_id, buffer, MetadataPolicy::BestEffort)?;
         let _permit = gate.acquire();
         std::fs::write(path, &buffer)?;
         Ok(())
@@ -153,6 +156,7 @@ impl SinglePageTemplate {
         source: &impl ObjectSource,
         page_id: ObjectId,
         buffer: &'b mut Vec<u8>,
+        policy: MetadataPolicy,
     ) -> Result<&'b [u8]> {
         let mut scratch = empty_document();
         scratch.max_id = self.shared_count;
@@ -164,7 +168,7 @@ impl SinglePageTemplate {
         let new_page_id = context.copy_page(source, &mut scratch, page_id)?;
         // Metadata is copied per output: /Info and XMP are not reachable from
         // any page, so they never land in the probed shared prefix.
-        let metadata = context.copy_document_metadata_objects(source, &mut scratch);
+        let metadata = context.copy_document_metadata_objects(source, &mut scratch, policy)?;
         finish_pages(&mut scratch, &[new_page_id])?;
         attach_document_metadata(&mut scratch, &metadata)?;
         let root = scratch
