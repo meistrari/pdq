@@ -89,7 +89,7 @@ impl<'a> PdfSource<'a> {
             // rebuild it from a raw object scan. Only already-failing files
             // reach this, so well-formed inputs never pay for it.
             Err(err) => {
-                return match Self::open_repaired(buffer, path) {
+                return match Self::open_repaired(buffer) {
                     Some(source) => Ok(source),
                     None => Err(upgrade_damaged_xref_error(err, path)),
                 }
@@ -106,15 +106,21 @@ impl<'a> PdfSource<'a> {
     /// file's own (damaged) cross-reference data entirely. `None` when the
     /// buffer cannot be repaired — encrypted, or no recoverable catalog —
     /// in which case callers surface their original error.
-    pub(crate) fn open_repaired(buffer: &'a [u8], path: &Path) -> Option<Self> {
+    pub(crate) fn open_repaired(buffer: &'a [u8]) -> Option<Self> {
         let document = crate::repair::reconstruct_document(buffer)?;
         let lazy = LazyPdf::new(buffer, document, true).ok()?;
-        eprintln!(
-            "pdq: warning: {}: damaged cross-reference data; reconstructed by \
-             scanning the file (best effort)",
-            path.display()
-        );
         Some(Self::Lazy(lazy))
+    }
+
+    /// Report a recovery only after the caller has accepted the source.
+    pub(crate) fn report_repair(&self, path: &Path) {
+        if self.repaired() {
+            eprintln!(
+                "pdq: warning: {}: damaged cross-reference data; reconstructed by \
+                 scanning the file (best effort)",
+                path.display()
+            );
+        }
     }
 
     /// Reject lossy decryption or reconstruction before exposing a byte
@@ -133,6 +139,7 @@ impl<'a> PdfSource<'a> {
                 label.display()
             )));
         }
+        self.report_repair(label);
         Ok(())
     }
 

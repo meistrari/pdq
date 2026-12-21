@@ -87,6 +87,7 @@ pub fn merge_with_options(
             let mmap = map_file(&input.path)?;
             let source =
                 open_merge_source(&mmap, &input.path, password, force_repair.contains(&index))?;
+            source.report_repair(&input.path);
             let mut context = CopyContext::new(CopyOptions {
                 prune_resources: !input.ranges.is_empty(),
                 ..CopyOptions::default()
@@ -293,7 +294,7 @@ fn open_merge_source<'a>(
     force_repair: bool,
 ) -> Result<PdfSource<'a>> {
     if force_repair {
-        PdfSource::open_repaired(buffer, path).ok_or_else(|| {
+        PdfSource::open_repaired(buffer).ok_or_else(|| {
             PdfOpsError::InvalidStructure(format!(
                 "{}: damaged cross-reference data; automatic repair failed",
                 path.display()
@@ -320,6 +321,7 @@ pub(crate) fn merge_whole_inputs_streaming(
                 let mmap = map_file(&input.path)?;
                 let source =
                     open_merge_source(&mmap, &input.path, password, force_repair.contains(&index))?;
+                source.report_repair(&input.path);
                 let appended = (|| {
                     let page_ids = source.page_ids()?;
                     if page_ids.is_empty() {

@@ -75,7 +75,7 @@ pub(crate) fn with_byte_repair_retry<'a, T>(
     let repaired = source.repaired();
     match operation(source) {
         Err(err) if is_byte_offset_damage(&err) && !repaired => {
-            let source = PdfSource::open_repaired(buffer, label).ok_or(err)?;
+            let source = PdfSource::open_repaired(buffer).ok_or(err)?;
             source.validate_byte_input(buffer, label)?;
             operation(source)
         }
@@ -99,13 +99,12 @@ pub(crate) fn with_repair_retry<'a, T>(
     operation: impl Fn(&PdfSource<'a>) -> Result<T>,
 ) -> Result<T> {
     let source = PdfSource::open(buffer, path, password)?;
+    source.report_repair(path);
     match operation(&source) {
         Err(err) if is_offset_damage(&err) && !source.repaired() => {
-            match PdfSource::open_repaired(buffer, path) {
-                Some(repaired) => operation(&repaired),
-                // Unrepairable: surface the original failure, not a new one.
-                None => Err(err),
-            }
+            let repaired = PdfSource::open_repaired(buffer).ok_or(err)?;
+            repaired.report_repair(path);
+            operation(&repaired)
         }
         result => result,
     }

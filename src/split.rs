@@ -120,8 +120,7 @@ impl<'a> PdfBytesDocument<'a> {
         if !is_byte_offset_damage(&err) || self.source.repaired() {
             return Err(err);
         }
-        let source =
-            PdfSource::open_repaired(self.input, Path::new(MEMORY_INPUT_LABEL)).ok_or(err)?;
+        let source = PdfSource::open_repaired(self.input).ok_or(err)?;
         source.validate_byte_input(self.input, Path::new(MEMORY_INPUT_LABEL))?;
         // Object IDs may change on reconstruction. Replace the index and
         // source together only after the new page tree has been walked.
