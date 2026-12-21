@@ -313,6 +313,12 @@ async function run() {
     assert(renderedOpt.length === 1, "optimized PDF must render cleanly");
     const bitmap = await createImageBitmap(new Blob([renderedOpt[0].png], { type: "image/png" }));
     assert(bitmap.width > 0 && bitmap.height > 0, "rendered optimized PDF bitmap must be valid");
+    // At 72 DPI the gradient starts at (36, 38) from the top left.
+    // Its upper right has high red and low green even after JPEG compression.
+    const ctx = new OffscreenCanvas(1, 1).getContext("2d");
+    ctx.drawImage(bitmap, 36 + 60, 38 + 10, 1, 1, 0, 0, 1, 1);
+    const [red, green] = ctx.getImageData(0, 0, 1, 1).data;
+    assert(red > 160 && green < 100, "optimized gradient changed color: R=" + red + " G=" + green);
     bitmap.close();
 
     const noop = optimize(textSimple);
