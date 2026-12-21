@@ -16,7 +16,7 @@ use crate::{
     range::{PageRangeError, PageRangeGroup},
     repair::{is_offset_damage, with_repair_retry},
     split::{empty_document, finish_pages},
-    write::{StreamingCopyContext, StreamingPdfWriter},
+    write::{check_pdf_byte_length, StreamingCopyContext, StreamingPdfWriter},
     PdfOpsError, Result,
 };
 
@@ -119,12 +119,17 @@ pub fn merge_with_options(
     }
 }
 
+/// One owned input for [`merge_from_bytes`]. Move an existing `Vec<u8>`
+/// into this struct to avoid copying it.
 #[derive(Debug, Clone)]
 pub struct MergeBytesInput {
+    /// PDF data borrowed by the merge for the duration of the call.
     pub bytes: Vec<u8>,
+    /// Ordered groups of pages, including repeats. Empty selects all pages.
     pub ranges: Vec<PageRangeGroup>,
 }
 
+/// Options shared by every input to [`merge_from_bytes_with_options`].
 #[derive(Debug, Clone, Default)]
 pub struct MergeBytesOptions {
     /// Password used to decrypt encrypted inputs. The empty user password is
@@ -134,6 +139,7 @@ pub struct MergeBytesOptions {
 }
 
 impl MergeBytesInput {
+    /// Select every page in the original order.
     pub fn all(bytes: Vec<u8>) -> Self {
         Self {
             bytes,
@@ -142,6 +148,11 @@ impl MergeBytesInput {
     }
 }
 
+/// Merge inputs in slice order into one owned, unencrypted PDF.
+///
+/// Whole inputs keep their resources. Explicit ranges enable pruning.
+/// The first input supplies document metadata. All inputs and the complete
+/// output coexist in memory, even when the writer streams whole documents.
 pub fn merge_from_bytes(inputs: &[MergeBytesInput]) -> Result<Vec<u8>> {
     merge_from_bytes_with_options(inputs, MergeBytesOptions::default())
 }
@@ -205,6 +216,7 @@ pub fn merge_from_bytes_with_options(
         attach_document_metadata(&mut target, &document_metadata)?;
         let mut pdf = Vec::new();
         target.save_to(&mut pdf)?;
+        check_pdf_byte_length(pdf.len())?;
         return Ok(pdf);
     }
 }
@@ -239,7 +251,11 @@ pub(crate) fn merge_whole_bytes_inputs_streaming(
             Ok(())
         })();
         match result {
-            Ok(()) => return writer.finish(),
+            Ok(()) => {
+                let pdf = writer.finish()?;
+                check_pdf_byte_length(pdf.len())?;
+                return Ok(pdf);
+            }
             Err(err) if is_offset_damage(&err) => match failed_index {
                 Some(index) if force_repair.insert(index) => continue,
                 _ => return Err(err),

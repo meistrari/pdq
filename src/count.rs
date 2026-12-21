@@ -1,8 +1,6 @@
 use std::path::Path;
 
-use crate::{load::map_file, repair::with_repair_retry, Result};
-
-const MEMORY_INPUT_LABEL: &str = "<memory>";
+use crate::{load::map_file, repair::with_repair_retry, Result, MEMORY_INPUT_LABEL};
 
 /// Count the pages in a PDF by walking the page tree (validated count).
 ///
@@ -25,7 +23,8 @@ pub fn page_count_with_password(input: &Path, password: Option<&str>) -> Result<
     count_impl(&mmap, input, password, true)
 }
 
-/// Like [`page_count`], but takes an in-memory PDF instead of a file path.
+/// Count pages by walking the page tree of a borrowed PDF. No temporary
+/// files are used. See [`page_count_fast_from_bytes`] to trust the root count.
 pub fn page_count_from_bytes(input: &[u8]) -> Result<usize> {
     page_count_from_bytes_with_password(input, None)
 }

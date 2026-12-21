@@ -619,6 +619,74 @@ feature. Text extraction is `pdq::extract_text` with `ExtractTextOptions
 { pages, password, annotations }`, returning `Vec<PageText>`, behind the
 `text` feature.
 
+### Working with PDF bytes
+
+Use the Rust APIs directly on data from a network request or an archive.
+They work without temporary files, including on `wasm32-unknown-unknown`
+with `default-features = false`. To use this API from another project
+before release, add the Git dependency and let Cargo pin the revision
+in your lockfile.
+
+```sh
+cargo add pdq --git https://github.com/meistrari/pdq --no-default-features
+```
+
+| Operation | Input | Return value on success |
+| --- | --- | --- |
+| `page_count_from_bytes` | `&[u8]` | Validated page count (`usize`) |
+| `page_count_fast_from_bytes` | `&[u8]` | Root count when plausible, otherwise a validated count |
+| `split_from_bytes` | `&[u8]`, `&[SplitBytesOutput]` | One `PdfBytesOutput` per request |
+| `split_pages_from_bytes` | `&[u8]`, `&SplitPagesOptions` | Consecutive chunks of up to `pages_per_file` pages |
+| `merge_from_bytes` | `&[MergeBytesInput]` | One complete PDF as a `Vec<u8>` |
+
+For repeated selections, open the document once. Each extraction reuses
+the page index and object caches and returns an independent PDF.
+
+```rust
+use pdq::{MergeBytesInput, PageRangeGroup, PdfBytesDocument};
+
+// Move the back cover to the front of a document with at least three pages.
+fn booklet(input: &[u8]) -> pdq::Result<Vec<u8>> {
+    let mut doc = PdfBytesDocument::open(input)?;
+    let cover = doc.extract(&PageRangeGroup::parse("z,1")?)?;
+    let body = doc.extract(&PageRangeGroup::parse("2-r2")?)?;
+    pdq::merge_from_bytes(&[
+        MergeBytesInput::all(cover),
+        MergeBytesInput::all(body),
+    ])
+}
+```
+
+**Ordering and resources.** Ranges use the same one-based syntax as the
+path APIs. Descending ranges and repeated pages retain their requested
+order. Each split result has a zero-based `index` and an owned `pdf`.
+Merge follows input order, then range order within each input. Empty
+`ranges` selects the entire input. Subsets, numeric-only split requests
+and explicit merge ranges enable pruning of unused shared resources.
+Whole-input merges and a single `1-z` split skip pruning.
+
+**Passwords and repair.** Count and split accept a password through their
+`_with_password` variants. Use `SplitPagesOptions::password` for chunks,
+`MergeBytesOptions::password` with `merge_from_bytes_with_options` for all
+merge inputs, or `PdfBytesDocument::open_with_password` for repeated use.
+The empty user password is tried first. Outputs are always unencrypted.
+The same [xref recovery](#damaged-pdfs) applies in memory. A bad offset
+found during a read triggers one retry per affected input. Encrypted
+inputs cannot be reconstructed. Password errors and repair warnings use
+`<memory:0>` for a single PDF and zero-based labels for merge inputs.
+
+**Memory.** Count and split borrow the input slice for the call.
+`PdfBytesDocument` borrows it for the document's lifetime and indexes
+all pages. A bounded one-shot split can stop at the highest requested
+page. Encrypted PDFs are fully decrypted in memory. Each `MergeBytesInput`
+owns a `Vec<u8>` that merge borrows, so move existing vectors into it to
+avoid copying. Budget for input, working data and all returned PDFs at
+once. Each output must be smaller than 4 GiB because object offsets are
+32-bit. This size check runs after serialization and imposes no overall
+memory budget. Available memory or the target's address space can run out
+earlier. For large batches, consume and drop each `extract` result before
+requesting the next one.
+
 ### Feature flags and MSRV
 
 | Feature | Default | Effect |

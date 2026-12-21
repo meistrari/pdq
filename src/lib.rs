@@ -1,3 +1,22 @@
+//! PDF operations for file paths and in-memory buffers.
+//!
+//! [`page_count_from_bytes`], [`split_from_bytes`] and [`split_pages_from_bytes`]
+//! borrow the input for one call. [`PdfBytesDocument`] keeps a borrow and a
+//! page index for repeated extraction. [`merge_from_bytes`] borrows a slice
+//! of [`MergeBytesInput`] values, each owning its PDF. These APIs require no
+//! filesystem and work with default features disabled.
+//!
+//! Split and merge preserve page order and repetitions. They return owned,
+//! unencrypted PDFs. Password and repair diagnostics identify inputs by
+//! zero-based labels such as `<memory:0>`. Damaged cross-references can be
+//! reconstructed for unencrypted inputs, with one retry per input when a
+//! bad offset is discovered during a read.
+//!
+//! Each resulting PDF must be smaller than 4 GiB (32-bit object offsets).
+//! The size check runs after serialization. Memory use has no fixed cap.
+//! Allow space for the inputs, working data and all requested outputs at once.
+//! For large batches, extract and release one range at a time.
+
 pub mod copy;
 pub mod count;
 pub mod dimensions;
@@ -54,13 +73,16 @@ pub use range::{PageRangeError, PageRangeGroup};
 pub use render::{render_pages, render_pages_from_bytes, RenderOptions, RenderedPage};
 pub use split::{
     split, split_from_bytes, split_from_bytes_with_password, split_pages, split_pages_from_bytes,
-    split_pages_with_options, split_pages_with_password, split_with_password, PdfBytesOutput,
-    SplitBytesOutput, SplitOutput, SplitPagesOptions,
+    split_pages_with_options, split_pages_with_password, split_with_password, PdfBytesDocument,
+    PdfBytesOutput, SplitBytesOutput, SplitOutput, SplitPagesOptions,
 };
 #[cfg(feature = "text")]
 pub use text::{extract_text, extract_text_from_bytes, ExtractTextOptions, PageText, TextRun};
 
 pub type Result<T> = std::result::Result<T, PdfOpsError>;
+
+// A single byte input uses the same source label as the first merge input.
+const MEMORY_INPUT_LABEL: &str = "<memory:0>";
 
 #[derive(Debug, thiserror::Error)]
 pub enum PdfOpsError {
