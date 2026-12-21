@@ -1305,14 +1305,13 @@ fn encode_jpeg(
 ) -> std::result::Result<Vec<u8>, &'static str> {
     let mut buf = Vec::new();
     let mut encoder = Encoder::new(&mut buf, quality);
-    if matches!(color_type, ColorType::Cmyk | ColorType::Ycck) {
-        // Use 4:4:4 interleaved baseline for 4-channel CMYK/YCCK streams:
-        // `jpeg-encoder` switches to multi-scan non-interleaved output when
-        // optimized Huffman tables are enabled, which triggers IDCT panics
-        // and edge-padding drift in `zune-jpeg` 0.5.15 for CMYK.
-        encoder.set_sampling_factor(SamplingFactor::F_1_1);
-    } else {
+    // Optimized Huffman tables make jpeg-encoder write separate component
+    // scans. zune-jpeg 0.5.15 renders 4:2:0 RGB scans with green stripes and
+    // can panic on CMYK. Only grayscale has a single component.
+    if color_type == ColorType::Luma {
         encoder.set_optimized_huffman_tables(true);
+    } else if matches!(color_type, ColorType::Cmyk | ColorType::Ycck) {
+        encoder.set_sampling_factor(SamplingFactor::F_1_1);
     }
     encoder
         .encode(pixels, width, height, color_type)

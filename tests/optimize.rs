@@ -139,7 +139,11 @@ fn jpeg_above_hysteresis_is_downscaled_and_shrunk() {
     let output = temp.path().join("out.pdf");
 
     // 800x800 JPEG drawn at 144x144 pt (2x2 in) => 400 DPI > 200 * 1.25 (250 DPI)
-    let pixels = make_noisy_rgb(800, 800);
+    // Leave texture in the lower half and two known color bands above it.
+    let mut pixels = make_noisy_rgb(800, 800);
+    let (rgb, _) = pixels.as_chunks_mut::<3>();
+    rgb[..200 * 800].fill([255, 255, 255]);
+    rgb[200 * 800..400 * 800].fill([255, 0, 0]);
     let jpeg = encode_jpeg(&pixels, 800, 800, ColorType::Rgb, 95);
 
     let mut doc = Document::with_version("1.7");
@@ -178,6 +182,25 @@ fn jpeg_above_hysteresis_is_downscaled_and_shrunk() {
         stream.dict.get(b"ColorSpace").unwrap().as_name().unwrap(),
         b"DeviceRGB"
     );
+
+    // Check the decoded colors away from the band edges. A multi-scan JPEG
+    // can decode to the expected dimensions but show green stripes.
+    let mut decoder = JpegDecoder::new(ZCursor::new(stream.content.as_slice()));
+    let decoded = decoder.decode().unwrap();
+    let (rgb, _) = decoded.as_chunks::<3>();
+    assert_eq!(rgb.len(), 400 * 400);
+    for &[r, g, b] in &rgb[..90 * 400] {
+        assert!(
+            r >= 240 && g >= 240 && b >= 240,
+            "expected white, got ({r}, {g}, {b})"
+        );
+    }
+    for &[r, g, b] in &rgb[110 * 400..190 * 400] {
+        assert!(
+            r >= 240 && g <= 15 && b <= 15,
+            "expected red, got ({r}, {g}, {b})"
+        );
+    }
 }
 
 #[test]
