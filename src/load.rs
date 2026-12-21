@@ -1,7 +1,6 @@
-use std::{fs::File, path::Path};
+use std::path::Path;
 
 use lopdf::{Document, FilterFunc, LoadOptions};
-use memmap2::{Mmap, MmapOptions};
 
 use crate::{
     filter::normalize_filter_names_for_lopdf_load, range::PageRangeError, PdfOpsError, Result,
@@ -109,9 +108,18 @@ pub(crate) fn ensure_decrypted(document: &Document, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn map_file(path: &Path) -> Result<Mmap> {
-    let file = File::open(path)?;
+#[cfg(any(unix, windows))]
+pub(crate) fn map_file(path: &Path) -> Result<memmap2::Mmap> {
+    let file = std::fs::File::open(path)?;
     // The mmap is read-only. Concurrent truncation of the input can still
     // SIGBUS the process, which is the standard memmap tradeoff.
-    Ok(unsafe { MmapOptions::new().map(&file)? })
+    Ok(unsafe { memmap2::MmapOptions::new().map(&file)? })
+}
+
+// Match memmap2's unsupported backend (including wasm32-unknown-unknown)
+// without depending on it. Preserve file-open errors on targets with a FS.
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn map_file(path: &Path) -> Result<Vec<u8>> {
+    std::fs::File::open(path)?;
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
 }
